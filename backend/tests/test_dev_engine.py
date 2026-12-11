@@ -835,12 +835,37 @@ async def test_e2e_autonomous_fastapi_project_build_debug_and_verify(tmp_path: P
                 },
             )
             assert run_resp.status_code == 200
-            run = run_resp.json()
+            initial_run = run_resp.json()
+            assert initial_run["id"]
+            assert initial_run["status"] in ("queued", "running", "waiting_for_approval", "completed")
+
+            # Poll durable background DevRun; approve code-execution steps paused by Windows non-isolated safety gate
+            import asyncio
+
+            run = initial_run
+            approved_ids = set()
+            for _ in range(120):
+                run = (await client.get(f"/api/dev-runs/{initial_run['id']}")).json()
+                if run["status"] == "waiting_for_approval":
+                    pending = (await client.get("/api/approvals?status=pending")).json()
+                    for ap in pending:
+                        if ap["task_id"] == run["task_id"] and ap["id"] not in approved_ids:
+                            approved_ids.add(ap["id"])
+                            dec = await client.post(
+                                f"/api/approvals/{ap['id']}/decide",
+                                json={"decision": "approve", "reason": "Verified code inspection"},
+                            )
+                            assert dec.status_code == 200
+                elif run["status"] in ("completed", "failed", "cancelled", "interrupted"):
+                    break
+                await asyncio.sleep(0.15)
 
             assert run["status"] == "completed"
+            assert len(approved_ids) >= 2  # pytest/ruff/verify_app required human approval on bare Windows host!
             assert run["debug_attempts"] == 1  # Recovered from 1 real pytest failure!
             assert run["test_results"]["all_passed"] is True
             assert run["test_results"]["passed"] == 1
+            assert run["app_verified"] is True
             assert set(run["files_modified"]) >= {
                 "app/__init__.py",
                 "app/main.py",

@@ -1023,7 +1023,10 @@ async function refreshSelectedProjectState() {
   const pid = els.devProjectSelect?.value;
   if (!pid || !els.devStatePanel) return;
   try {
-    const details = await api.getProjectDetails(pid);
+    const [details, iso] = await Promise.all([
+      api.getProjectDetails(pid),
+      api.executionStatus().catch(() => null),
+    ]);
     const p = details.project;
     const tree = details.tree || [];
     const runs = details.runs || [];
@@ -1033,12 +1036,20 @@ async function refreshSelectedProjectState() {
     const projCard = document.createElement("div");
     projCard.className = "card-item";
     const pTitle = document.createElement("strong");
-    pTitle.textContent = `📁 ${p.name} • ${p.autonomy_mode === "authorized_workspace" ? "Authorized Autonomous" : "Manual Approval"}`;
+    pTitle.textContent = `📁 ${p.name} • ${p.autonomy_mode === "authorized_workspace" ? "Authorized Workspace" : "Manual Approval"}`;
     const pMeta = document.createElement("div");
     pMeta.className = "hint-text";
     pMeta.textContent = `${p.private_local_only ? "Private Local-Only" : "Cloud Eligible"} • Last Tests: ${p.last_test_status || "not run"}`;
     projCard.appendChild(pTitle);
     projCard.appendChild(pMeta);
+    if (iso) {
+      const isoEl = document.createElement("div");
+      isoEl.className = "hint-text";
+      isoEl.textContent = iso.isolated
+        ? `Isolation: ${iso.backend} (network blocked, RAM=${iso.limits?.memory_limit_mb || 512}MB)`
+        : "Execution Boundary: Host Approval Required (Win32 Job limits active; no container isolation)";
+      projCard.appendChild(isoEl);
+    }
     els.devStatePanel.appendChild(projCard);
 
     if (runs.length > 0) {
@@ -1046,15 +1057,27 @@ async function refreshSelectedProjectState() {
       const runCard = document.createElement("div");
       runCard.className = "card-item";
       const rTitle = document.createElement("strong");
-      rTitle.textContent = `Build: ${latest.status.toUpperCase()} (${latest.phase})`;
+      rTitle.textContent = `Build: ${latest.status.toUpperCase()} (${latest.phase} • ${latest.progress || 0}%)`;
       const rMeta = document.createElement("div");
       rMeta.className = "hint-text";
       const tr = latest.test_results
         ? `passed=${latest.test_results.passed || 0}, failed=${latest.test_results.failed || 0}`
         : "not run";
-      rMeta.textContent = `Debug retries: ${latest.debug_attempts} • Files: ${(latest.files_modified || []).length} • Cmds: ${(latest.commands_executed || []).length} • Tests: ${tr}`;
+      rMeta.textContent = `Debug retries: ${latest.debug_attempts} • Files: ${(latest.files_modified || []).length} • Cmds: ${(latest.commands_executed || []).length} • Tests: ${tr} • App Startup: ${latest.app_verified ? "verified" : "unverified"}`;
       runCard.appendChild(rTitle);
       runCard.appendChild(rMeta);
+      if (["queued", "running", "waiting_for_approval", "cancelling"].includes(latest.status)) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-small";
+        cancelBtn.textContent = "Cancel Build";
+        cancelBtn.onclick = async () => {
+          await api.cancelDevRun(latest.id);
+          await refreshSelectedProjectState();
+          await refreshTasks();
+        };
+        runCard.appendChild(cancelBtn);
+      }
       if (latest.plan && latest.plan.length > 0) {
         const planEl = document.createElement("div");
         planEl.className = "hint-text";
@@ -1153,14 +1176,27 @@ if (els.developForm) {
     }
     try {
       els.developBtn.disabled = true;
-      els.developBtn.textContent = "Building & Testing...";
+      els.developBtn.textContent = "Queued (Polling Progress)...";
       setAssistantStatus("executing", "Building Project...");
-      const run = await api.developProject(pid, { goal, conversation_id: state.conversationId });
+      let run = await api.developProject(pid, { goal, conversation_id: state.conversationId });
+      await refreshSelectedProjectState();
+
+      // Poll durable background DevRun independently of HTTP timeout
+      while (["queued", "running", "cancelling"].includes(run.status)) {
+        await new Promise((r) => setTimeout(r, 1200));
+        run = await api.getDevRun(run.id);
+        els.developBtn.textContent = `Running (${run.phase} • ${run.progress || 0}%)...`;
+        await Promise.allSettled([refreshSelectedProjectState(), refreshApprovals(), refreshTasks()]);
+      }
+
       appendMessage("assistant", run.summary || `Dev run finished: ${run.status}`, {
         meta: `Dev Engine • ${run.status}`,
         plan: run.plan,
       });
-      setAssistantStatus(run.status === "completed" ? "completed" : "failed", run.status);
+      setAssistantStatus(
+        run.status === "completed" ? "completed" : run.status === "waiting_for_approval" ? "waiting" : "failed",
+        run.status
+      );
       await Promise.allSettled([
         refreshSelectedProjectState(),
         refreshTasks(),

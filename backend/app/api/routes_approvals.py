@@ -61,6 +61,18 @@ async def decide_approval(
         details=payload.reason,
     )
 
+    linked_dev_run = await container.db.get_dev_run_by_task_id(decided.task_id)
+    if linked_dev_run is not None:
+        updated_run = await container.dev_run_manager.resume_after_approval(decided, actor)
+        return {
+            "approval": decided.model_dump(),
+            "execution": {
+                "status": updated_run.status,
+                "run_id": updated_run.id,
+                "reply": updated_run.summary or "",
+            },
+        }
+
     if new_status == ApprovalStatus.REJECTED:
         await container.db.update_task(
             decided.task_id,

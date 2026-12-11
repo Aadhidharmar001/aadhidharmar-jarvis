@@ -1,4 +1,4 @@
-const CACHE_NAME = "jarvis-pwa-v7";
+const CACHE_NAME = "jarvis-pwa-v8";
 const ASSETS = [
   "/",
   "/static/styles/main.css",

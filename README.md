@@ -26,8 +26,9 @@ JARVIS is a modular, security-first, local-first personal AI operating assistant
 ## Configuration (`.env`)
 
 Copy `.env.example` to `.env` before first launch. Key settings for the Autonomous Software Development Engine:
-- `WORKSPACE_ROOT=./data/workspaces` — Sandboxed root folder for JARVIS-managed software projects
+- `WORKSPACE_ROOT=./data/workspaces` — Sandboxed root folder for JARVIS-managed software projects (direct edits inside `.git/`, `.jarvis/`, and `.venv/` are blocked)
 - `COMMAND_EXECUTION_TIMEOUT_SECONDS=45`, `MAX_DEV_STEPS_PER_RUN=24`, `MAX_DEBUG_ITERATIONS=4` — Bounded execution budgets
+- `EXECUTION_ISOLATION_BACKEND=none` (`none` | `docker`) — Autonomous execution of untrusted code is **disabled by default** on Windows bare host (`none`) and requires human approval per execution; Win32 Job Objects still enforce RAM/process/CPU limits and process-tree termination
 - `MODEL_ROUTING_MODE=local_only` (`local_only` | `hybrid_auto` | `cloud_preferred`)
 - `CLOUD_ROUTING_ENABLED=false` & `CLOUD_DAILY_TOKEN_BUDGET=200000` — Explicit user opt-in and daily cap before routing off-host
 

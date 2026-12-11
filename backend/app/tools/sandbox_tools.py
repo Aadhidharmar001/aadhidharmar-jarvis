@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Iterable, Set
+from typing import Set
 
 from pydantic import BaseModel, Field
 
@@ -40,6 +40,12 @@ BLOCKED_MODULES: Set[str] = {
     "requests",
     "playwright",
     "pyautogui",
+    "pip",
+    "ensurepip",
+    "venv",
+    "distutils",
+    "setuptools",
+    "pkg_resources",
 }
 
 BLOCKED_CALLS: Set[str] = {

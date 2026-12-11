@@ -13,10 +13,11 @@ from app.execution.runner import ControlledCommandRunner
 from app.memory.embeddings import EmbeddingService
 from app.memory.rag import DocumentRAGService
 from app.memory.store import MemoryStore
-from app.models.schemas import PermissionLevel, TaskStatus
+from app.models.schemas import PermissionLevel
 from app.security.audit import AuditLogger
 from app.security.policy import SecurityPolicy
 from app.services.briefing import BriefingService
+from app.services.dev_run_manager import DevRunManager, DuplicateDevRunError
 from app.services.google_workspace import GoogleWorkspaceClient
 from app.services.llm_provider import LLMProvider, build_llm_provider
 from app.services.model_router import HybridModelRouter, RoutingDecision
@@ -79,7 +80,9 @@ class JarvisContainer:
             policy=self.policy,
             audit=self.audit,
             workspace_manager=self.workspace_manager,
+            isolation_manager=self.command_runner.isolation,
         )
+        self.dev_run_manager = DevRunManager(lambda: self)
         register_builtin_tools(self.tool_registry, settings, self.memory_store)
         register_sandbox_tools(self.tool_registry, settings)
         register_browser_tools(self.tool_registry, settings)
@@ -123,7 +126,6 @@ class JarvisContainer:
         self.runtime_cloud_budget: int = settings.cloud_daily_token_budget
 
         async def _handle_develop_project(args: _DevelopProjectToolInput) -> str:
-            # Ensure project exists in authorized mode if newly requested
             existing = await self.db.get_workspace_project_by_name(args.project_name)
             if not existing:
                 await self.workspace_manager.create_project(
@@ -132,27 +134,22 @@ class JarvisContainer:
                     autonomy_mode="authorized_workspace",
                     private_local_only=True,
                 )
-            proj, _ = await self.workspace_manager.resolve_project(args.project_name)
-            conv = await self.db.create_conversation(title=f"Tool Dev: {proj.name}")
-            task = await self.db.create_task(
-                conversation_id=conv.id,
-                description=f"[{proj.name}] {args.goal[:180]}",
-                status=TaskStatus.PLANNING,
-            )
-            routing = await self.select_llm_for_task(
-                task_complexity="complex_dev",
-                private_local_only=proj.private_local_only,
-                messages=[{"role": "user", "content": args.goal}],
-            )
-            agent = self.build_dev_agent(llm_override=routing.llm)
-            run = await agent.run(
-                project_name=proj.name,
-                goal=args.goal,
-                actor="supervisor-tool",
-                conversation_id=conv.id,
-                task_id=task.id,
-            )
-            return json.dumps(run.model_dump(), indent=2)
+            try:
+                run = await self.dev_run_manager.start_run(
+                    project_id_or_name=args.project_name,
+                    goal=args.goal,
+                    actor="supervisor-tool",
+                )
+                return json.dumps(run.model_dump(), indent=2)
+            except DuplicateDevRunError as exc:
+                return json.dumps(
+                    {
+                        "conflict": True,
+                        "message": str(exc),
+                        "active_run": exc.active_run.model_dump(),
+                    },
+                    indent=2,
+                )
 
         self.tool_registry.register(
             RegisteredTool(

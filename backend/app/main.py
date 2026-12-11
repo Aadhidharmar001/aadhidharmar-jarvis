@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI
@@ -67,6 +66,7 @@ def create_app(
             )
 
         app.state.jarvis = container
+        await container.dev_run_manager.recover_interrupted_runs()
         if settings.enable_background_scheduler:
             container.scheduler.start()
         logger.info(
@@ -77,6 +77,7 @@ def create_app(
         try:
             yield
         finally:
+            await container.dev_run_manager.shutdown()
             await container.scheduler.stop()
             await db.close()
             logger.info("JARVIS backend stopped.")

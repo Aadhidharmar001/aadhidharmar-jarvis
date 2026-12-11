@@ -28,11 +28,12 @@ class SecurityPolicy:
         *,
         autonomy_category: str = "standard",
         project_authorized: bool = False,
+        autonomous_execution_allowed: bool = False,
     ) -> str:
         """
         Return policy decision:
           - 'allow' for Level 1 (Automatic)
-          - 'allow_autonomous' for authorized workspace edit/test operations
+          - 'allow_autonomous' for authorized workspace edits (or isolated tests)
           - 'require_approval' for Level 2 (Approval Required)
           - 'deny' for Level 3 (Restricted)
         """
@@ -41,7 +42,13 @@ class SecurityPolicy:
         if permission_level == PermissionLevel.AUTOMATIC:
             return "allow"
         if permission_level == PermissionLevel.APPROVAL_REQUIRED:
-            if project_authorized and autonomy_category in ("workspace_edit", "workspace_test"):
+            if project_authorized and autonomy_category == "workspace_edit":
+                return "allow_autonomous"
+            if (
+                project_authorized
+                and autonomy_category == "workspace_test"
+                and autonomous_execution_allowed
+            ):
                 return "allow_autonomous"
             return "require_approval"
         return "deny"

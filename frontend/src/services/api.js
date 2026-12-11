@@ -155,8 +155,15 @@ export const api = {
   developProject: (projectId, payload) =>
     apiRequest(`/api/projects/${encodeURIComponent(projectId)}/develop`, {
       method: "POST",
-      timeoutMs: 240000,
+      timeoutMs: 30000,
       body: JSON.stringify(payload),
     }),
+  getDevRun: (runId) =>
+    apiRequest(`/api/dev-runs/${encodeURIComponent(runId)}`),
+  cancelDevRun: (runId) =>
+    apiRequest(`/api/dev-runs/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+    }),
+  executionStatus: () => apiRequest("/api/execution/status"),
   routerStatus: () => apiRequest("/api/router/status"),
 };

@@ -321,10 +321,14 @@ class DevRunRecord(BaseModel):
     goal: str
     status: str
     phase: str
+    progress: int = 0
     plan: List[str] = Field(default_factory=list)
     files_modified: List[str] = Field(default_factory=list)
     commands_executed: List[Dict[str, Any]] = Field(default_factory=list)
     test_results: Optional[Dict[str, Any]] = None
+    app_verified: bool = False
+    requires_app_verification: bool = False
+    state_snapshot: Optional[Dict[str, Any]] = None
     errors: List[str] = Field(default_factory=list)
     debug_attempts: int = 0
     summary: Optional[str] = None

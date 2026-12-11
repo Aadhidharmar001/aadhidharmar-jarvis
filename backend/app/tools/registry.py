@@ -61,11 +61,13 @@ class ToolRegistry:
         policy: SecurityPolicy,
         audit: AuditLogger,
         workspace_manager: Optional[Any] = None,
+        isolation_manager: Optional[Any] = None,
     ) -> None:
         self.db = db
         self.policy = policy
         self.audit = audit
         self.workspace_manager = workspace_manager
+        self.isolation_manager = isolation_manager
         self._tools: Dict[str, RegisteredTool] = {}
 
     def register(self, tool: RegisteredTool) -> None:
@@ -159,10 +161,18 @@ class ToolRegistry:
             except Exception:
                 project_authorized = False
 
+        autonomous_execution_allowed = False
+        isolation_limitation = ""
+        if self.isolation_manager is not None:
+            cap = self.isolation_manager.probe_capability()
+            autonomous_execution_allowed = bool(cap.autonomous_execution_allowed)
+            isolation_limitation = cap.limitation or ""
+
         decision = self.policy.evaluate(
             tool.permission_level,
             autonomy_category=tool.autonomy_category,
             project_authorized=project_authorized,
+            autonomous_execution_allowed=autonomous_execution_allowed,
         )
 
         if decision == "deny":
@@ -183,10 +193,16 @@ class ToolRegistry:
 
         if decision == "require_approval":
             if approval is None:
-                approval_reason = (
-                    (reason or "").strip()
-                    or f"Tool '{tool_name}' requires human approval (Level 2)."
+                default_reason = (
+                    f"Host lacks container/VM execution isolation ({isolation_limitation or 'isolation disabled'}); human approval is required for '{tool_name}'."
+                    if tool.autonomy_category == "workspace_test" and not autonomous_execution_allowed
+                    else f"Tool '{tool_name}' requires human approval (Level 2)."
                 )
+                approval_reason = (reason or "").strip()
+                if tool.autonomy_category == "workspace_test" and not autonomous_execution_allowed:
+                    approval_reason = f"{approval_reason} — {default_reason}".strip(" —") if approval_reason else default_reason
+                elif not approval_reason:
+                    approval_reason = default_reason
                 pending = await self.db.create_approval(
                     task_id=task_id,
                     conversation_id=conversation_id,

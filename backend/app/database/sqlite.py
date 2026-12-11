@@ -55,6 +55,18 @@ class SQLiteDatabase:
             cols = {row["name"] for row in await cur.fetchall()}
         if "embedding_json" not in cols:
             await self._conn.execute("ALTER TABLE memories ADD COLUMN embedding_json TEXT")
+
+        # Safe lightweight migrations for durable DevRun state tracking
+        async with self._conn.execute("PRAGMA table_info(dev_runs)") as cur:
+            dev_cols = {row["name"] for row in await cur.fetchall()}
+        for col_name, col_def in (
+            ("progress", "INTEGER NOT NULL DEFAULT 0"),
+            ("app_verified", "INTEGER NOT NULL DEFAULT 0"),
+            ("requires_app_verification", "INTEGER NOT NULL DEFAULT 0"),
+            ("state_json", "TEXT"),
+        ):
+            if col_name not in dev_cols:
+                await self._conn.execute(f"ALTER TABLE dev_runs ADD COLUMN {col_name} {col_def}")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -1080,6 +1092,7 @@ class SQLiteDatabase:
         return await self.get_workspace_project(project_id)
 
     def _row_to_dev_run(self, r: aiosqlite.Row) -> DevRunRecord:
+        keys = r.keys()
         return DevRunRecord(
             id=r["id"],
             project_id=r["project_id"],
@@ -1087,11 +1100,19 @@ class SQLiteDatabase:
             goal=r["goal"],
             status=r["status"],
             phase=r["phase"],
+            progress=int(r["progress"]) if "progress" in keys and r["progress"] is not None else 0,
             plan=json.loads(r["plan_json"] or "[]"),
             files_modified=json.loads(r["files_modified_json"] or "[]"),
             commands_executed=json.loads(r["commands_executed_json"] or "[]"),
             test_results=json.loads(r["test_results_json"])
             if r["test_results_json"]
+            else None,
+            app_verified=bool(r["app_verified"]) if "app_verified" in keys else False,
+            requires_app_verification=bool(r["requires_app_verification"])
+            if "requires_app_verification" in keys
+            else False,
+            state_snapshot=json.loads(r["state_json"])
+            if ("state_json" in keys and r["state_json"])
             else None,
             errors=json.loads(r["errors_json"] or "[]"),
             debug_attempts=r["debug_attempts"],
@@ -1107,16 +1128,31 @@ class SQLiteDatabase:
         project_id: str,
         goal: str,
         task_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+        status: str = "running",
+        phase: str = "planning",
+        requires_app_verification: bool = False,
     ) -> DevRunRecord:
-        rid = str(uuid.uuid4())
+        rid = run_id or str(uuid.uuid4())
         now = utc_now_iso()
         await self.conn.execute(
             """
             INSERT INTO dev_runs (
-                id, project_id, task_id, goal, status, phase, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 'running', 'planning', ?, ?)
+                id, project_id, task_id, goal, status, phase, progress,
+                app_verified, requires_app_verification, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
             """,
-            (rid, project_id, task_id, goal, now, now),
+            (
+                rid,
+                project_id,
+                task_id,
+                goal,
+                status,
+                phase,
+                1 if requires_app_verification else 0,
+                now,
+                now,
+            ),
         )
         await self.conn.commit()
         return DevRunRecord(
@@ -1124,8 +1160,11 @@ class SQLiteDatabase:
             project_id=project_id,
             task_id=task_id,
             goal=goal,
-            status="running",
-            phase="planning",
+            status=status,
+            phase=phase,
+            progress=0,
+            app_verified=False,
+            requires_app_verification=requires_app_verification,
             created_at=now,
             updated_at=now,
         )
@@ -1136,6 +1175,81 @@ class SQLiteDatabase:
         ) as cur:
             row = await cur.fetchone()
             return self._row_to_dev_run(row) if row else None
+
+    async def get_active_dev_run(self, project_id: str) -> Optional[DevRunRecord]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM dev_runs
+            WHERE project_id = ?
+              AND status IN ('queued', 'running', 'waiting_for_approval', 'cancelling')
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (project_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return self._row_to_dev_run(row) if row else None
+
+    async def get_dev_run_by_task_id(self, task_id: str) -> Optional[DevRunRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM dev_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+            (task_id,),
+        ) as cur:
+            row = await cur.fetchone()
+            return self._row_to_dev_run(row) if row else None
+
+    async def mark_interrupted_dev_runs(self) -> int:
+        """Mark unfinished queued/running dev runs as 'interrupted' on startup/shutdown."""
+        now = utc_now_iso()
+        async with self.conn.execute(
+            """
+            SELECT id, task_id, errors_json FROM dev_runs
+            WHERE status IN ('queued', 'running', 'cancelling')
+            """
+        ) as cur:
+            rows = await cur.fetchall()
+        count = 0
+        for row in rows:
+            errs = json.loads(row["errors_json"] or "[]")
+            msg = "Backend restarted while development run was active; marked interrupted (never completed)."
+            if msg not in errs:
+                errs.append(msg)
+            await self.conn.execute(
+                """
+                UPDATE dev_runs SET
+                    status = 'interrupted',
+                    phase = 'interrupted',
+                    errors_json = ?,
+                    summary = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(errs), msg, now, now, row["id"]),
+            )
+            if row["task_id"]:
+                await self.conn.execute(
+                    """
+                    UPDATE tasks SET
+                        status = ?,
+                        error = ?,
+                        updated_at = ?,
+                        completed_at = ?
+                    WHERE id = ? AND status NOT IN (?, ?)
+                    """,
+                    (
+                        TaskStatus.FAILED.value,
+                        msg,
+                        now,
+                        now,
+                        row["task_id"],
+                        TaskStatus.COMPLETED.value,
+                        TaskStatus.CANCELLED.value,
+                    ),
+                )
+            count += 1
+        if count:
+            await self.conn.commit()
+        return count
 
     async def list_dev_runs(
         self, project_id: Optional[str] = None, limit: int = 25
@@ -1156,10 +1270,14 @@ class SQLiteDatabase:
         *,
         status: Optional[str] = None,
         phase: Optional[str] = None,
+        progress: Optional[int] = None,
         plan: Optional[List[str]] = None,
         files_modified: Optional[List[str]] = None,
         commands_executed: Optional[List[Dict[str, Any]]] = None,
         test_results: Optional[Dict[str, Any]] = None,
+        app_verified: Optional[bool] = None,
+        requires_app_verification: Optional[bool] = None,
+        state_snapshot: Optional[Dict[str, Any]] = None,
         errors: Optional[List[str]] = None,
         debug_attempts: Optional[int] = None,
         summary: Optional[str] = None,
@@ -1172,14 +1290,16 @@ class SQLiteDatabase:
         await self.conn.execute(
             """
             UPDATE dev_runs SET
-                status = ?, phase = ?, plan_json = ?, files_modified_json = ?,
-                commands_executed_json = ?, test_results_json = ?, errors_json = ?,
+                status = ?, phase = ?, progress = ?, plan_json = ?, files_modified_json = ?,
+                commands_executed_json = ?, test_results_json = ?, app_verified = ?,
+                requires_app_verification = ?, state_json = ?, errors_json = ?,
                 debug_attempts = ?, summary = ?, updated_at = ?, completed_at = ?
             WHERE id = ?
             """,
             (
                 status if status is not None else existing.status,
                 phase if phase is not None else existing.phase,
+                progress if progress is not None else existing.progress,
                 json.dumps(plan if plan is not None else existing.plan),
                 json.dumps(
                     files_modified
@@ -1197,6 +1317,21 @@ class SQLiteDatabase:
                     else existing.test_results
                 )
                 if (test_results is not None or existing.test_results is not None)
+                else None,
+                1 if (app_verified if app_verified is not None else existing.app_verified) else 0,
+                1
+                if (
+                    requires_app_verification
+                    if requires_app_verification is not None
+                    else existing.requires_app_verification
+                )
+                else 0,
+                json.dumps(
+                    state_snapshot
+                    if state_snapshot is not None
+                    else existing.state_snapshot
+                )
+                if (state_snapshot is not None or existing.state_snapshot is not None)
                 else None,
                 json.dumps(errors if errors is not None else existing.errors),
                 debug_attempts

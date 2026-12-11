@@ -59,6 +59,20 @@ class Settings(BaseSettings):
     max_dev_steps_per_run: int = Field(default=24, alias="MAX_DEV_STEPS_PER_RUN")
     max_debug_iterations: int = Field(default=4, alias="MAX_DEBUG_ITERATIONS")
 
+    # Execution Isolation & Resource Limits
+    execution_isolation_backend: str = Field(
+        default="none", alias="EXECUTION_ISOLATION_BACKEND"
+    )  # "none" | "docker"
+    docker_sandbox_image: str = Field(
+        default="python:3.12-slim", alias="DOCKER_SANDBOX_IMAGE"
+    )
+    sandbox_memory_limit_mb: int = Field(default=512, alias="SANDBOX_MEMORY_LIMIT_MB")
+    sandbox_cpu_percent: int = Field(default=75, alias="SANDBOX_CPU_PERCENT")
+    sandbox_max_processes: int = Field(default=32, alias="SANDBOX_MAX_PROCESSES")
+    allow_unisolated_autonomous_execution: bool = Field(
+        default=False, alias="ALLOW_UNISOLATED_AUTONOMOUS_EXECUTION"
+    )
+
     # Hybrid Model Routing
     model_routing_mode: str = Field(default="local_only", alias="MODEL_ROUTING_MODE")
     cloud_routing_enabled: bool = Field(

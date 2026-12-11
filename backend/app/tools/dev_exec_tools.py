@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from app.execution.runner import ControlledCommandRunner
+from app.execution.runner import ALLOWED_PYTHON_MODULES, ControlledCommandRunner
 from app.models.schemas import PermissionLevel
 from app.tools.registry import RegisteredTool, ToolRegistry
 from app.workspace.manager import WorkspaceManager
@@ -16,6 +16,18 @@ class RunPythonProjectInput(BaseModel):
     script_path: Optional[str] = Field(default=None, max_length=300)
     module: Optional[str] = Field(default=None, max_length=64)
     args: List[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("module")
+    @classmethod
+    def _validate_module_allowlist(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if cleaned not in ALLOWED_PYTHON_MODULES:
+            raise ValueError(
+                f"Module '{cleaned}' is not permitted in workspace_run_python; allowed={sorted(ALLOWED_PYTHON_MODULES)}."
+            )
+        return cleaned
 
 
 class RunPytestInput(BaseModel):
@@ -136,8 +148,9 @@ def register_dev_exec_tools(
         return json.dumps(res, indent=2)
 
     async def handle_run_node(args: RunNodeInput) -> str:
-        # Force npm install/ci through approval-gated npm_install tool
-        if args.tool == "npm" and args.args and args.args[0] in {"install", "ci"}:
+        # Force npm package installation/mutation commands through approval-gated npm_install tool
+        blocked_npm = {"install", "ci", "i", "add", "update", "up", "exec", "x", "npx", "pkg", "config", "set"}
+        if args.tool == "npm" and any((a or "").strip().lower() in blocked_npm for a in args.args):
             raise ValueError("Use workspace_npm_install for dependency installation (requires approval).")
         _, proj_root = await workspace.resolve_project(args.project_name)
         res = await runner.run_node_or_npm(proj_root, tool=args.tool, args=args.args)
@@ -145,8 +158,7 @@ def register_dev_exec_tools(
 
     async def handle_npm_install(args: NpmInstallInput) -> str:
         _, proj_root = await workspace.resolve_project(args.project_name)
-        npm_args = ["install", *args.packages] if args.packages else ["install"]
-        res = await runner.run_node_or_npm(proj_root, tool="npm", args=npm_args)
+        res = await runner.install_npm_packages(proj_root, packages=args.packages)
         return json.dumps(res, indent=2)
 
     registry.register(
@@ -240,12 +252,12 @@ def register_dev_exec_tools(
     registry.register(
         RegisteredTool(
             name="workspace_run_node",
-            description="Run node script or npm test/run/lint/build inside a project workspace.",
+            description="Run node script or inspected npm command (--ignore-scripts) — ALWAYS requires human approval.",
             input_model=RunNodeInput,
             permission_level=PermissionLevel.APPROVAL_REQUIRED,
             timeout_seconds=timeout_seconds,
             handler=handle_run_node,
-            autonomy_category="workspace_test",
+            autonomy_category="sensitive",
         )
     )
     registry.register(

@@ -94,10 +94,13 @@ def validate_workspace_path(raw_path: str, base_dir: Path, *, allow_root: bool =
     if not allow_root and resolved == base:
         raise SecurityViolationError("Operation requires a file path inside the project, not project root.")
 
-    # Protect internal checkpoint/metadata directory from direct tampering
-    jarvis_meta = (base / ".jarvis").resolve()
-    if resolved == jarvis_meta or resolved.is_relative_to(jarvis_meta):
-        raise SecurityViolationError("Direct modification of internal .jarvis metadata is blocked.")
+    # Protect internal metadata, git hooks/config, and virtualenv internals from file-tool tampering
+    for protected in (".jarvis", ".git", ".venv"):
+        prot_path = (base / protected).resolve()
+        if resolved == prot_path or resolved.is_relative_to(prot_path):
+            raise SecurityViolationError(
+                f"Direct access or modification inside protected directory '{protected}' is blocked."
+            )
 
     return resolved
 

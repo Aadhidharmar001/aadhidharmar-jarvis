@@ -10,12 +10,12 @@ from app.models.schemas import (
     CreateProjectRequest,
     DevelopProjectRequest,
     DevRunRecord,
-    TaskStatus,
     UpdateProjectRequest,
     WorkspaceProjectRecord,
 )
 from app.security.auth import require_auth
 from app.services.container import JarvisContainer, get_container
+from app.services.dev_run_manager import DuplicateDevRunError
 
 router = APIRouter(prefix="/api", tags=["projects"])
 
@@ -108,43 +108,17 @@ async def develop_project_route(
     container: JarvisContainer = Depends(get_container),
 ) -> DevRunRecord:
     try:
-        proj, _ = await container.workspace_manager.resolve_project(project_id)
+        return await container.dev_run_manager.start_run(
+            project_id_or_name=project_id,
+            goal=payload.goal,
+            actor=actor,
+            conversation_id=payload.conversation_id,
+            max_steps=payload.max_steps,
+        )
     except ToolExecutionError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    conv_id = payload.conversation_id
-    if not conv_id:
-        conv = await container.db.create_conversation(title=f"Dev: {proj.name}")
-        conv_id = conv.id
-
-    task = await container.db.create_task(
-        conversation_id=conv_id,
-        description=f"[{proj.name}] {payload.goal[:180]}",
-        status=TaskStatus.PLANNING,
-    )
-
-    routing = await container.select_llm_for_task(
-        task_complexity="complex_dev",
-        private_local_only=proj.private_local_only,
-        messages=[{"role": "user", "content": payload.goal}],
-    )
-    await container.audit.log(
-        actor=actor,
-        action="dev_agent_start",
-        decision="allowed",
-        outcome="started",
-        details=f"project={proj.name}, provider={routing.provider_name}/{routing.model_name}, route={routing.reason}",
-    )
-
-    agent = container.build_dev_agent(llm_override=routing.llm)
-    return await agent.run(
-        project_name=proj.name,
-        goal=payload.goal,
-        actor=actor,
-        conversation_id=conv_id,
-        task_id=task.id,
-        max_steps=payload.max_steps,
-    )
+    except DuplicateDevRunError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/projects/{project_id}/runs", response_model=List[DevRunRecord])
@@ -166,6 +140,36 @@ async def get_dev_run(
     if not run:
         raise HTTPException(status_code=404, detail="Development run not found.")
     return run
+
+
+@router.post("/dev-runs/{run_id}/cancel", response_model=DevRunRecord)
+async def cancel_dev_run(
+    run_id: str,
+    actor: str = Depends(require_auth),
+    container: JarvisContainer = Depends(get_container),
+) -> DevRunRecord:
+    try:
+        return await container.dev_run_manager.cancel_run(run_id, actor=actor)
+    except ToolExecutionError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/execution/status")
+async def get_execution_isolation_status(
+    _: str = Depends(require_auth),
+    container: JarvisContainer = Depends(get_container),
+) -> Dict[str, Any]:
+    cap = container.command_runner.isolation_status(refresh=True)
+    lim = container.command_runner.isolation.limits
+    return {
+        **cap.to_dict(),
+        "limits": {
+            "memory_limit_mb": lim.memory_limit_mb,
+            "cpu_percent": lim.cpu_percent,
+            "max_processes": lim.max_processes,
+            "timeout_seconds": lim.timeout_seconds,
+        },
+    }
 
 
 @router.get("/router/status")
