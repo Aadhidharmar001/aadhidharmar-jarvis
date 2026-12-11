@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+.env.local
+*.key
+*.pem
+credentials.json
+token.json
+
+# Data & Databases (never commit personal data)
+*.db
+*.db-shm
+*.db-wal
+data/memory/*.db
+data/memory/*.db-shm
+data/memory/*.db-wal
+data/documents/*
+!data/documents/.gitkeep
+data/logs/*
+!data/logs/.gitkeep
+data/screenshots/*
+data/workspaces/*
+.ruff_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

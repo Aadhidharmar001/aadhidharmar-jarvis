@@ -1,0 +1,21 @@
+app:
+  name: JARVIS
+  version: 1.0.0
+  milestone: 6
+
+llm:
+  default_provider: ollama
+  default_model: llama3.2
+  temperature: 0.2
+  timeout_seconds: 60
+
+security:
+  require_approval_for_level_2: true
+  block_level_3: true
+  max_tool_calls_per_turn: 5
+  rate_limit_rpm: 60
+
+voice:
+  stt_mode: browser
+  tts_mode: browser
+  wake_word_enabled: false

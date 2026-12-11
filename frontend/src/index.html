@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#040814" />
+  <title>JARVIS AI — Personal Operating Assistant</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/public/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/static/styles/main.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-orb"></span>
+        <div>
+          <h1>JARVIS</h1>
+          <span class="subtitle">Personal Autonomous Operating Assistant</span>
+        </div>
+      </div>
+
+      <div class="status-cluster">
+        <div id="assistantStatusPill" class="status-pill status-idle">
+          <span class="dot"></span>
+          <span id="assistantStatusText">Online</span>
+        </div>
+        <div id="backendConnPill" class="conn-pill">Backend: Checking...</div>
+        <div id="llmConnPill" class="conn-pill">LLM: Checking...</div>
+        <button id="briefingBtn" class="btn-small" title="Run JARVIS Tactical Briefing">⚡ Briefing</button>
+        <button id="mobileMenuBtn" class="btn-icon mobile-only" title="Panels">☰</button>
+        <button id="openSettingsBtn" class="btn-secondary">Settings</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <div id="mobileViewBar" class="mobile-nav mobile-only">
+      <button type="button" class="mobile-view-btn active" data-view="chat">💬 Chat</button>
+      <button type="button" class="mobile-view-btn" data-view="hud">🎙️ HUD & Voice</button>
+      <button type="button" class="mobile-view-btn" data-view="panels">⚙️ Panels</button>
+    </div>
+    <main class="workspace">
+      <!-- Left Sidebar: Conversations & Voice Core -->
+      <aside id="leftSidebar" class="panel sidebar-left">
+        <div class="voice-core-card">
+          <canvas id="waveformCanvas" width="220" height="220"></canvas>
+          <div class="voice-controls">
+            <button id="micBtn" class="btn-primary" title="Speak to JARVIS">
+              🎙️ Voice Input
+            </button>
+            <button id="stopSpeakBtn" class="btn-secondary" title="Stop speaking" disabled>
+              ⏹ Stop Voice
+            </button>
+          </div>
+          <label class="toggle-row">
+            <input type="checkbox" id="autoSpeakToggle" checked />
+            <span>Speak responses aloud</span>
+          </label>
+          <label class="toggle-row">
+            <input type="checkbox" id="wakeWordToggle" />
+            <span>Hands-free "JARVIS" wake mode</span>
+          </label>
+        </div>
+
+        <div class="hud-telemetry-card">
+          <div class="panel-header">
+            <h2>HUD Telemetry</h2>
+          </div>
+          <div id="telemetryGrid" class="telemetry-grid">
+            <div class="telemetry-stat"><span>CPU</span><strong id="telCpu">--%</strong></div>
+            <div class="telemetry-stat"><span>RAM</span><strong id="telRam">--%</strong></div>
+            <div class="telemetry-stat"><span>Power</span><strong id="telPower">--</strong></div>
+          </div>
+          <div id="telWindow" class="hint-text telemetry-window">Window: --</div>
+        </div>
+
+        <div class="panel-header">
+          <h2>Conversations</h2>
+          <button id="newChatBtn" class="btn-small">+ New</button>
+        </div>
+        <div id="conversationList" class="scroll-list"></div>
+      </aside>
+
+      <!-- Center: Chat Interface -->
+      <section class="panel chat-panel">
+        <div id="chatMessages" class="chat-messages">
+          <div class="msg msg-assistant">
+            <div class="msg-meta">JARVIS • System Ready</div>
+            <div class="msg-body">Good day. I am online and operating within your configured security policy. How can I assist you?</div>
+          </div>
+        </div>
+
+        <div class="quick-chips">
+          <button type="button" class="chip-btn" data-prompt="Check live system telemetry and active processes.">⚡ Telemetry</button>
+          <button type="button" class="chip-btn" data-prompt="List currently open desktop windows.">🪟 Open Windows</button>
+          <button type="button" class="chip-btn" data-prompt="List files in my approved documents directory.">📁 Files</button>
+          <button type="button" class="chip-btn" data-prompt="Capture a screenshot of my desktop.">📸 Screen</button>
+        </div>
+
+        <form id="chatForm" class="chat-input-bar">
+          <textarea
+            id="chatInput"
+            rows="1"
+            placeholder="Command JARVIS: telemetry, web research, Playwright browser, Python sandbox, or desktop control..."
+            required
+          ></textarea>
+          <button type="submit" id="sendBtn" class="btn-primary">Send</button>
+        </form>
+      </section>
+
+      <!-- Right Sidebar: Approvals, Tasks, Memory -->
+      <aside id="rightSidebar" class="panel sidebar-right">
+        <div class="tab-bar">
+          <button class="tab-btn active" data-tab="approvals">
+            Approvals <span id="approvalBadge" class="badge hidden">0</span>
+          </button>
+          <button class="tab-btn" data-tab="dev">Dev</button>
+          <button class="tab-btn" data-tab="tasks">Tasks</button>
+          <button class="tab-btn" data-tab="memory">Memory</button>
+          <button class="tab-btn" data-tab="knowledge">RAG</button>
+          <button class="tab-btn" data-tab="ops">
+            Ops <span id="opsBadge" class="badge hidden">0</span>
+          </button>
+          <button class="tab-btn" data-tab="audit">Audit</button>
+          <button class="tab-btn" data-tab="tools">Tools</button>
+        </div>
+
+        <!-- Approvals Tab -->
+        <div id="tab-approvals" class="tab-content active">
+          <p class="hint-text">Level 2 actions pause here until you explicitly approve their exact parameters.</p>
+          <div id="approvalList" class="scroll-list"></div>
+        </div>
+
+        <!-- Dev Engine Tab -->
+        <div id="tab-dev" class="tab-content">
+          <form id="createProjectForm" class="memory-form">
+            <div class="rag-search-row">
+              <input id="newProjectName" type="text" placeholder="New project slug (e.g. task-api)..." required />
+              <button type="submit" class="btn-small">+ Project</button>
+            </div>
+            <div class="card-actions">
+              <label class="toggle-row">
+                <input type="checkbox" id="newProjectAuto" checked />
+                <span>Authorized autonomous workspace</span>
+              </label>
+              <label class="toggle-row">
+                <input type="checkbox" id="newProjectPrivate" checked />
+                <span>Private (local-only)</span>
+              </label>
+            </div>
+          </form>
+          <div class="rag-search-row">
+            <select id="devProjectSelect"></select>
+            <button type="button" id="toggleAutonomyBtn" class="btn-small">Toggle Autonomy</button>
+          </div>
+          <form id="developForm" class="memory-form">
+            <textarea id="developGoal" rows="2" placeholder="Describe app or feature to build, test & verify..." required></textarea>
+            <button type="submit" id="developBtn" class="btn-primary">Run Autonomous Build</button>
+          </form>
+          <div id="devStatePanel" class="scroll-list"></div>
+        </div>
+
+        <!-- Tasks Tab -->
+        <div id="tab-tasks" class="tab-content">
+          <div id="taskList" class="scroll-list"></div>
+        </div>
+
+        <!-- Memory Tab -->
+        <div id="tab-memory" class="tab-content">
+          <form id="memoryForm" class="memory-form">
+            <select id="memoryCategory">
+              <option value="preference">Preference</option>
+              <option value="project">Project</option>
+              <option value="instruction">Instruction</option>
+              <option value="fact">Fact</option>
+            </select>
+            <input id="memoryContent" type="text" placeholder="Add personal memory..." required />
+            <button type="submit" class="btn-small">Save</button>
+          </form>
+          <div id="memoryList" class="scroll-list"></div>
+        </div>
+
+        <!-- Knowledge RAG Tab -->
+        <div id="tab-knowledge" class="tab-content">
+          <div class="rag-controls">
+            <input id="ragFileInput" type="file" accept=".txt,.md,.pdf,.json,.csv,.py,.yaml,.yml,.log,.html" />
+            <div class="card-actions">
+              <button type="button" id="ragUploadBtn" class="btn-small">Upload & Index</button>
+              <button type="button" id="ragSyncBtn" class="btn-small">Sync Approved Docs</button>
+            </div>
+            <form id="ragSearchForm" class="rag-search-row">
+              <input id="ragSearchInput" type="text" placeholder="Semantic RAG search..." />
+              <button type="submit" class="btn-small">Search</button>
+            </form>
+          </div>
+          <div id="knowledgeList" class="scroll-list"></div>
+        </div>
+
+        <!-- Ops (Reminders, Automations, Alerts) Tab -->
+        <div id="tab-ops" class="tab-content">
+          <form id="reminderForm" class="memory-form">
+            <input id="reminderTitle" type="text" placeholder="Reminder title..." required />
+            <div class="rag-search-row">
+              <input id="reminderMinutes" type="number" min="1" max="43200" value="15" title="Minutes from now" />
+              <select id="reminderRecurrence">
+                <option value="none">Once</option>
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+              </select>
+              <button type="submit" class="btn-small">+ Remind</button>
+            </div>
+          </form>
+          <div class="card-actions">
+            <button type="button" id="addBriefingJobBtn" class="btn-small">+ Daily Briefing Job</button>
+            <button type="button" id="addRagSyncJobBtn" class="btn-small">+ Auto RAG Sync</button>
+          </div>
+          <div id="opsList" class="scroll-list"></div>
+        </div>
+
+        <!-- Audit Tab -->
+        <div id="tab-audit" class="tab-content">
+          <div class="panel-header">
+            <span class="hint-text">Tamper-evident security & tool activity log.</span>
+            <button type="button" id="refreshAuditBtn" class="btn-small">Refresh</button>
+          </div>
+          <div id="auditList" class="scroll-list"></div>
+        </div>
+
+        <!-- Tools Tab -->
+        <div id="tab-tools" class="tab-content">
+          <p class="hint-text">Registered capabilities & security policy levels (L1 Auto, L2 Approval, L3 Blocked).</p>
+          <div id="toolsList" class="scroll-list"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>JARVIS Settings</h2>
+        <button id="closeSettingsBtn" class="btn-icon">✕</button>
+      </div>
+      <form id="settingsForm" class="settings-form">
+        <label>
+          LLM Provider
+          <select id="settingProvider">
+            <option value="ollama">Ollama (Local, Free)</option>
+            <option value="gemini">Google Gemini API</option>
+            <option value="openai">OpenAI API</option>
+          </select>
+        </label>
+        <label>
+          Model Name
+          <input id="settingModel" type="text" placeholder="e.g. llama3.2 or gemini-2.5-flash" required />
+        </label>
+        <label>
+          Temperature (0.0 - 2.0)
+          <input id="settingTemp" type="number" step="0.1" min="0" max="2" value="0.2" />
+        </label>
+        <label>
+          Hybrid Model Routing Mode
+          <select id="settingRoutingMode">
+            <option value="local_only">Local Only (Ollama Privacy Default)</option>
+            <option value="hybrid_auto">Hybrid Auto (Escalate complex dev if allowed)</option>
+            <option value="cloud_preferred">Cloud Preferred (If budget & opt-in allow)</option>
+          </select>
+        </label>
+        <label class="toggle-row">
+          <input type="checkbox" id="settingCloudEnabled" />
+          <span>Explicitly allow optional Cloud routing (respects Private Local-Only projects)</span>
+        </label>
+        <label>
+          Daily Cloud Token Budget
+          <input id="settingCloudBudget" type="number" min="1000" step="1000" value="200000" />
+        </label>
+        <div id="routerUsageHint" class="hint-text"></div>
+        <label>
+          API Bearer Token (only if JARVIS_API_TOKEN is set)
+          <input id="settingApiToken" type="password" placeholder="Optional for local; required for remote" />
+        </label>
+        <div class="modal-actions">
+          <button type="submit" class="btn-primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="/static/pages/app.js"></script>
+</body>
+</html>
