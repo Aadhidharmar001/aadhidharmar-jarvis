@@ -188,30 +188,54 @@ async def delete_automation(
 @router.get("/events")
 async def stream_hud_events(
     request: Request,
+    once: bool = Query(default=False),
     _: str = Depends(require_auth),
     container: JarvisContainer = Depends(get_container),
 ) -> StreamingResponse:
-    """Server-Sent Events stream for real-time unread notifications & pending approvals."""
+    """Server-Sent Events stream for real-time tasks, notifications & pending approvals."""
+
+    async def _build_payload() -> str:
+        unread = await container.db.list_notifications(unread_only=True, limit=10)
+        pending_approvals = await container.db.list_approvals(
+            status=ApprovalStatus.PENDING, limit=20
+        )
+        active_tasks = await container.db.list_active_tasks(limit=20)
+        return json.dumps(
+            {
+                "unread_notifications": len(unread),
+                "pending_approvals": len(pending_approvals),
+                "active_tasks_count": len(active_tasks),
+                "active_tasks": [
+                    {
+                        "id": t.id,
+                        "status": t.status.value,
+                        "progress": t.progress,
+                        "specialist": t.specialist,
+                        "task_kind": t.task_kind,
+                        "interpreted_objective": t.interpreted_objective or t.description,
+                        "plan": t.plan[:5],
+                        "tool_calls": [
+                            {"tool_name": c.tool_name, "status": c.status}
+                            for c in t.tool_calls[-4:]
+                        ],
+                    }
+                    for t in active_tasks
+                ],
+                "latest_notification": unread[0].model_dump() if unread else None,
+            }
+        )
 
     async def _event_stream() -> AsyncIterator[str]:
         last_payload = ""
         while not await request.is_disconnected():
-            unread = await container.db.list_notifications(unread_only=True, limit=10)
-            pending_approvals = await container.db.list_approvals(
-                status=ApprovalStatus.PENDING, limit=20
-            )
-            payload = json.dumps(
-                {
-                    "unread_notifications": len(unread),
-                    "pending_approvals": len(pending_approvals),
-                    "latest_notification": unread[0].model_dump() if unread else None,
-                }
-            )
+            payload = await _build_payload()
             if payload != last_payload:
                 last_payload = payload
                 yield f"data: {payload}\n\n"
             else:
                 yield ": keepalive\n\n"
+            if once:
+                break
             await asyncio.sleep(2.0)
 
     return StreamingResponse(_event_stream(), media_type="text/event-stream")

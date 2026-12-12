@@ -127,10 +127,12 @@ class ProactiveScheduler:
             ran_jobs += 1
 
         health_alerts = await self.check_system_alerts()
+        expired_memories = await self.db.prune_expired_memories()
         return {
             "triggered_reminders": triggered_reminders,
             "ran_jobs": ran_jobs,
             "health_alerts": health_alerts,
+            "expired_memories": expired_memories,
         }
 
     async def check_system_alerts(

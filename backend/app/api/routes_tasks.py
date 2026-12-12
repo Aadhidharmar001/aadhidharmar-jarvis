@@ -4,8 +4,7 @@ from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.database.sqlite import utc_now_iso
-from app.models.schemas import TaskRecord, TaskStatus
+from app.models.schemas import TaskExecuteRequest, TaskRecord
 from app.security.auth import require_auth
 from app.services.container import JarvisContainer, get_container
 
@@ -18,6 +17,21 @@ async def list_tasks(
     container: JarvisContainer = Depends(get_container),
 ) -> List[TaskRecord]:
     return await container.db.list_tasks(limit=30)
+
+
+@router.post("/execute", response_model=TaskRecord)
+async def execute_task(
+    payload: TaskExecuteRequest,
+    actor: str = Depends(require_auth),
+    container: JarvisContainer = Depends(get_container),
+) -> TaskRecord:
+    return await container.start_autonomous_task(
+        goal=payload.goal,
+        actor=actor,
+        conversation_id=payload.conversation_id,
+        specialist_hint=payload.specialist_hint,
+        idempotency_key=payload.idempotency_key,
+    )
 
 
 @router.get("/{task_id}", response_model=TaskRecord)
@@ -38,20 +52,7 @@ async def cancel_task(
     actor: str = Depends(require_auth),
     container: JarvisContainer = Depends(get_container),
 ) -> TaskRecord:
-    task = await container.db.get_task(task_id)
-    if not task:
+    cancelled = await container.task_engine.cancel_task(task_id, actor=actor)
+    if cancelled is None:
         raise HTTPException(status_code=404, detail="Task not found.")
-    updated = await container.db.update_task(
-        task_id,
-        status=TaskStatus.CANCELLED,
-        completed_at=utc_now_iso(),
-    )
-    await container.audit.log(
-        actor=actor,
-        action="task_cancel",
-        decision="allowed",
-        outcome="cancelled",
-        details=f"Task {task_id} cancelled by {actor}.",
-    )
-    assert updated is not None
-    return updated
+    return cancelled

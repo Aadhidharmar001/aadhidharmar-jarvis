@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL,
     description TEXT NOT NULL,
+    interpreted_objective TEXT,
+    specialist TEXT NOT NULL DEFAULT 'general',
+    task_kind TEXT NOT NULL DEFAULT 'general',
     plan_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL,
     progress INTEGER NOT NULL DEFAULT 0,
@@ -31,6 +34,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     result_json TEXT,
     error TEXT,
     approval_id TEXT,
+    worker_instance_id TEXT,
+    last_heartbeat_at TEXT,
+    state_json TEXT,
+    idempotency_key TEXT,
+    parent_task_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     completed_at TEXT,
@@ -38,6 +46,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY,
@@ -46,6 +55,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     tool_name TEXT NOT NULL,
     arguments_json TEXT NOT NULL,
     action_hash TEXT NOT NULL,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    execution_idempotency_key TEXT,
     status TEXT NOT NULL,
     reason TEXT NOT NULL,
     decided_by TEXT,
@@ -56,12 +67,32 @@ CREATE TABLE IF NOT EXISTS approvals (
 
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS tool_executions (
+    idempotency_key TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    approval_id TEXT,
+    tool_name TEXT NOT NULL,
+    action_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_executions_task ON tool_executions(task_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
     category TEXT NOT NULL,
     content TEXT NOT NULL,
     importance INTEGER NOT NULL DEFAULT 5,
     expires_at TEXT,
+    embedding_json TEXT,
+    source TEXT NOT NULL DEFAULT 'user',
+    status TEXT NOT NULL DEFAULT 'active',
+    superseded_by TEXT,
+    conflict_note TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

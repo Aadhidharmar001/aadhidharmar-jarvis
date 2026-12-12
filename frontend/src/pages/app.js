@@ -18,6 +18,7 @@ const els = {
   chatMessages: document.getElementById("chatMessages"),
   chatForm: document.getElementById("chatForm"),
   chatInput: document.getElementById("chatInput"),
+  bgTaskToggle: document.getElementById("bgTaskToggle"),
   sendBtn: document.getElementById("sendBtn"),
   micBtn: document.getElementById("micBtn"),
   stopSpeakBtn: document.getElementById("stopSpeakBtn"),
@@ -51,9 +52,11 @@ const els = {
   approvalList: document.getElementById("approvalList"),
   approvalBadge: document.getElementById("approvalBadge"),
   taskList: document.getElementById("taskList"),
+  tasksBadge: document.getElementById("tasksBadge"),
   memoryForm: document.getElementById("memoryForm"),
   memoryCategory: document.getElementById("memoryCategory"),
   memoryContent: document.getElementById("memoryContent"),
+  showInactiveMemories: document.getElementById("showInactiveMemories"),
   memoryList: document.getElementById("memoryList"),
   settingsModal: document.getElementById("settingsModal"),
   openSettingsBtn: document.getElementById("openSettingsBtn"),
@@ -137,6 +140,13 @@ function appendMessage(role, content, extra = {}) {
   body.textContent = content;
   wrap.appendChild(body);
 
+  if (extra.objective) {
+    const objDiv = document.createElement("div");
+    objDiv.className = "msg-plan";
+    objDiv.textContent = "Objective: " + extra.objective;
+    wrap.appendChild(objDiv);
+  }
+
   if (extra.plan && extra.plan.length > 0) {
     const planDiv = document.createElement("div");
     planDiv.className = "msg-plan";
@@ -204,14 +214,18 @@ async function submitMessage(text, voiceMode = false) {
   }, 1000);
 
   try {
-    const res = await api.sendChat(trimmed, state.conversationId, voiceMode);
+    const useBackground = Boolean(els.bgTaskToggle?.checked);
+    const res = await api.sendChat(trimmed, state.conversationId, voiceMode, useBackground);
     state.conversationId = res.conversation_id;
     sessionStorage.setItem(CONV_STORAGE_KEY, res.conversation_id);
 
     const statusLabelMap = {
+      queued: "Queued",
       completed: "Completed",
       waiting_for_approval: "Waiting for approval",
       failed: "Failed",
+      cancelled: "Cancelled",
+      interrupted: "Interrupted",
       executing: "Executing",
       planning: "Planning",
     };
@@ -225,11 +239,14 @@ async function submitMessage(text, voiceMode = false) {
       meta: isFailed
         ? `LLM / System Error • ${res.provider_used}/${res.model_used}`
         : `${res.specialist || "general"} • ${res.provider_used}/${res.model_used}`,
+      objective: res.interpreted_objective,
       plan: res.plan,
       toolCalls: res.tool_calls,
     });
 
-    if (!isFailed && els.autoSpeak.checked && res.reply) {
+    if (res.queued && res.task_id) {
+      trackBackgroundTask(res.task_id, res.provider_used, res.model_used);
+    } else if (!isFailed && els.autoSpeak.checked && res.reply) {
       voice.speak(res.reply);
     }
 
@@ -353,8 +370,16 @@ async function handleApprovalDecision(approvalId, decision) {
     setAssistantStatus("executing", decision === "approve" ? "Executing..." : "Cancelling...");
     const res = await api.decideApproval(approvalId, decision);
     if (res.execution?.reply) {
-      appendMessage("assistant", res.execution.reply, { meta: "Approved Execution" });
-      setAssistantStatus("completed", "Completed");
+      appendMessage("assistant", res.execution.reply, {
+        meta:
+          res.execution?.status === "waiting_for_approval"
+            ? "Next Approval Required"
+            : "Approved Execution",
+      });
+      setAssistantStatus(
+        res.execution?.status === "waiting_for_approval" ? "waiting_for_approval" : "completed",
+        res.execution?.status === "waiting_for_approval" ? "Waiting for approval" : "Completed"
+      );
     } else {
       appendMessage("assistant", "Action rejected and cancelled.", { meta: "Security" });
       setAssistantStatus("idle", "Online");
@@ -366,9 +391,65 @@ async function handleApprovalDecision(approvalId, decision) {
   }
 }
 
+async function trackBackgroundTask(taskId, providerUsed, modelUsed) {
+  const activeStates = new Set(["queued", "thinking", "planning", "executing"]);
+  let polls = 0;
+  while (polls < 100) {
+    polls += 1;
+    await new Promise((r) => setTimeout(r, 1200));
+    try {
+      const t = await api.getTask(taskId);
+      await refreshTasks();
+      if (activeStates.has(t.status)) {
+        setAssistantStatus(t.status, `${t.specialist || "general"} • ${t.status} (${t.progress}%)`);
+        continue;
+      }
+      if (t.status === "waiting_for_approval") {
+        setAssistantStatus("waiting_for_approval", "Waiting for approval");
+        await refreshApprovals();
+        appendMessage(
+          "assistant",
+          `Task paused for human approval (Approval ID: ${t.approval_id || "pending"}).`,
+          { meta: `${t.specialist || "general"} • Approval`, plan: t.plan, toolCalls: t.tool_calls }
+        );
+        return;
+      }
+      const replyText =
+        (t.result && typeof t.result === "object" && t.result.reply) ||
+        (typeof t.result === "string" ? t.result : "") ||
+        t.error ||
+        `Task ended with status: ${t.status}.`;
+      setAssistantStatus(t.status === "completed" ? "idle" : t.status, t.status);
+      appendMessage("assistant", replyText, {
+        meta: `${t.specialist || "general"} • ${providerUsed}/${modelUsed}`,
+        objective: t.interpreted_objective,
+        plan: t.plan,
+        toolCalls: t.tool_calls,
+      });
+      await Promise.allSettled([refreshConversations(), refreshApprovals(), refreshAudit()]);
+      return;
+    } catch {
+      return;
+    }
+  }
+}
+
 async function refreshTasks() {
   try {
     const tasks = await api.listTasks();
+    const activeStatuses = new Set([
+      "queued",
+      "thinking",
+      "planning",
+      "executing",
+      "waiting_for_approval",
+    ]);
+    const activeCount = tasks.filter((t) => activeStatuses.has(t.status)).length;
+    if (els.tasksBadge) {
+      els.tasksBadge.textContent = String(activeCount);
+      els.tasksBadge.classList.toggle("hidden", activeCount === 0);
+    }
+
     els.taskList.innerHTML = "";
     if (tasks.length === 0) {
       els.taskList.innerHTML = `<div class="hint-text">No tasks recorded yet.</div>`;
@@ -378,19 +459,42 @@ async function refreshTasks() {
       const card = document.createElement("div");
       card.className = "card-item";
       const title = document.createElement("strong");
-      title.textContent = t.description;
+      title.textContent = t.interpreted_objective || t.description;
       const meta = document.createElement("div");
       meta.className = "hint-text";
-      meta.textContent = `Status: ${t.status} (${t.progress}%)`;
+      meta.textContent = `[${t.specialist || "general"} • ${t.task_kind || "general"}] Status: ${t.status} (${t.progress}%)`;
       card.appendChild(title);
       card.appendChild(meta);
-      if (t.status === "waiting_for_approval" || t.status === "executing") {
+
+      if (t.plan && t.plan.length > 0) {
+        const planEl = document.createElement("div");
+        planEl.className = "hint-text";
+        planEl.textContent = `Plan: ${t.plan.join(" → ")}`;
+        card.appendChild(planEl);
+      }
+
+      if (t.tool_calls && t.tool_calls.length > 0) {
+        const toolsEl = document.createElement("div");
+        toolsEl.className = "hint-text";
+        toolsEl.textContent =
+          "Tools: " + t.tool_calls.map((c) => `${c.tool_name} [${c.status}]`).join(", ");
+        card.appendChild(toolsEl);
+      }
+
+      if (t.error) {
+        const errEl = document.createElement("div");
+        errEl.className = "hint-text";
+        errEl.textContent = `Note: ${t.error}`;
+        card.appendChild(errEl);
+      }
+
+      if (activeStatuses.has(t.status)) {
         const cancelBtn = document.createElement("button");
         cancelBtn.className = "btn-small";
         cancelBtn.textContent = "Cancel";
         cancelBtn.onclick = async () => {
           await api.cancelTask(t.id);
-          await refreshTasks();
+          await Promise.all([refreshTasks(), refreshApprovals(), refreshAudit()]);
         };
         card.appendChild(cancelBtn);
       }
@@ -403,7 +507,8 @@ async function refreshTasks() {
 
 async function refreshMemories() {
   try {
-    const memories = await api.listMemories();
+    const includeInactive = Boolean(els.showInactiveMemories?.checked);
+    const memories = await api.listMemories(includeInactive);
     els.memoryList.innerHTML = "";
     if (memories.length === 0) {
       els.memoryList.innerHTML = `<div class="hint-text">No memories saved yet.</div>`;
@@ -417,6 +522,23 @@ async function refreshMemories() {
       cat.textContent = `[${m.category}] `;
       top.appendChild(cat);
       top.appendChild(document.createTextNode(m.content));
+
+      const meta = document.createElement("div");
+      meta.className = "hint-text";
+      meta.textContent = `Source: ${m.source || "user"} • Status: ${m.status || "active"}${m.conflict_note ? ` • ${m.conflict_note}` : ""}`;
+
+      const actions = document.createElement("div");
+      actions.className = "card-actions";
+      if (m.status && m.status !== "active") {
+        const restoreBtn = document.createElement("button");
+        restoreBtn.className = "btn-small";
+        restoreBtn.textContent = "Restore";
+        restoreBtn.onclick = async () => {
+          await api.restoreMemory(m.id);
+          await refreshMemories();
+        };
+        actions.appendChild(restoreBtn);
+      }
       const del = document.createElement("button");
       del.className = "btn-small";
       del.textContent = "Delete";
@@ -424,13 +546,20 @@ async function refreshMemories() {
         await api.deleteMemory(m.id);
         await refreshMemories();
       };
+      actions.appendChild(del);
+
       card.appendChild(top);
-      card.appendChild(del);
+      card.appendChild(meta);
+      card.appendChild(actions);
       els.memoryList.appendChild(card);
     }
   } catch {
     // ignore
   }
+}
+
+if (els.showInactiveMemories) {
+  els.showInactiveMemories.addEventListener("change", () => refreshMemories());
 }
 
 // Event Listeners
@@ -977,13 +1106,27 @@ function connectLiveEvents() {
   try {
     const es = new EventSource("/api/events");
     let firstMessage = true;
-    es.onmessage = () => {
+    es.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(evt.data || "{}");
+        if (els.tasksBadge && typeof data.active_tasks_count === "number") {
+          els.tasksBadge.textContent = String(data.active_tasks_count);
+          els.tasksBadge.classList.toggle("hidden", data.active_tasks_count === 0);
+        }
+        if (els.approvalBadge && typeof data.pending_approvals === "number") {
+          els.approvalBadge.textContent = String(data.pending_approvals);
+          els.approvalBadge.classList.toggle("hidden", data.pending_approvals === 0);
+        }
+      } catch {
+        // ignore parse errors on keepalive
+      }
       if (firstMessage) {
         firstMessage = false;
         return;
       }
       refreshOps();
       refreshApprovals();
+      refreshTasks();
     };
   } catch {
     // fallback polling remains active

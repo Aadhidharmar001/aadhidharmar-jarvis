@@ -56,7 +56,13 @@ async function apiRequest(path, options = {}) {
 
 export const api = {
   health: () => apiRequest("/api/health", { timeoutMs: 10000 }),
-  sendChat: (message, conversationId = null, voiceMode = false) =>
+  sendChat: (
+    message,
+    conversationId = null,
+    voiceMode = false,
+    background = false,
+    idempotencyKey = null
+  ) =>
     apiRequest("/api/chat", {
       method: "POST",
       timeoutMs: 130000,
@@ -64,12 +70,25 @@ export const api = {
         message,
         conversation_id: conversationId,
         voice_mode: voiceMode,
+        background,
+        idempotency_key: idempotencyKey,
       }),
     }),
   listConversations: () => apiRequest("/api/conversations"),
   getMessages: (conversationId) =>
     apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/messages`),
   listTasks: () => apiRequest("/api/tasks"),
+  getTask: (taskId) => apiRequest(`/api/tasks/${encodeURIComponent(taskId)}`),
+  executeTask: (goal, conversationId = null, specialistHint = null, idempotencyKey = null) =>
+    apiRequest("/api/tasks/execute", {
+      method: "POST",
+      body: JSON.stringify({
+        goal,
+        conversation_id: conversationId,
+        specialist_hint: specialistHint,
+        idempotency_key: idempotencyKey,
+      }),
+    }),
   cancelTask: (taskId) =>
     apiRequest(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
   listApprovals: (status = null) =>
@@ -79,12 +98,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ decision, reason }),
     }),
-  listMemories: () => apiRequest("/api/memory"),
+  listMemories: (includeInactive = false) =>
+    apiRequest(`/api/memory?include_inactive=${includeInactive ? "true" : "false"}`),
   createMemory: (category, content) =>
     apiRequest("/api/memory", {
       method: "POST",
       body: JSON.stringify({ category, content, importance: 5 }),
     }),
+  restoreMemory: (id) =>
+    apiRequest(`/api/memory/${encodeURIComponent(id)}/restore`, { method: "POST" }),
   deleteMemory: (id) =>
     apiRequest(`/api/memory/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getSettings: () => apiRequest("/api/settings"),

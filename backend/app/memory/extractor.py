@@ -36,9 +36,16 @@ _EXTRACTION_RULES: List[Tuple[re.Pattern[str], MemoryCategory, int]] = [
 ]
 
 
+_UNTRUSTED_BLOCK_RE = re.compile(
+    r"\[BEGIN UNTRUSTED TOOL OUTPUT\].*?(?:\[END UNTRUSTED TOOL OUTPUT\]|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
 def extract_memory_candidates(user_message: str) -> List[Tuple[MemoryCategory, str, int]]:
     """Extract high-confidence durable preferences, instructions, projects, and facts."""
-    text = re.sub(r"\s+", " ", (user_message or "")).strip()
+    sanitized = _UNTRUSTED_BLOCK_RE.sub(" ", user_message or "")
+    text = re.sub(r"\s+", " ", sanitized).strip()
     if len(text) < 8 or len(text) > 1000:
         return []
     # Skip pure questions
@@ -74,6 +81,7 @@ async def auto_extract_and_store(
                 category=category,
                 content=content,
                 importance=importance,
+                source="auto_extracted",
             )
             saved.append(rec)
         except Exception:

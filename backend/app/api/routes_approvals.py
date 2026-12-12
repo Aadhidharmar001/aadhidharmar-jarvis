@@ -42,6 +42,13 @@ async def decide_approval(
             detail=f"Approval already decided (status={existing.status.value}).",
         )
 
+    parent_task = await container.db.get_task(existing.task_id)
+    if payload.decision == "approve" and parent_task is not None and parent_task.status == TaskStatus.CANCELLED:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot approve action for a cancelled task.",
+        )
+
     new_status = (
         ApprovalStatus.APPROVED
         if payload.decision == "approve"
@@ -78,6 +85,7 @@ async def decide_approval(
             decided.task_id,
             status=TaskStatus.CANCELLED,
             error=payload.reason or "Rejected by user.",
+            clear_state_snapshot=True,
             completed_at=utc_now_iso(),
         )
         await container.db.add_message(
@@ -88,12 +96,36 @@ async def decide_approval(
         )
         return {"approval": decided.model_dump(), "execution": {"status": "rejected"}}
 
-    workflow = container.build_workflow()
-    execution = await workflow.resume_after_approval(approval=decided, actor=actor)
+    async def _resume_workflow(tracked_task, cancel_event):
+        routing = await container.select_llm_for_task(
+            messages=[{"role": "user", "content": tracked_task.description or decided.tool_name}]
+        )
+        workflow = container.build_workflow(
+            llm_override=routing.llm,
+            routing_decision=routing,
+        )
+        return await workflow.resume_after_approval(
+            approval=decided,
+            actor=actor,
+            cancel_event=cancel_event,
+        )
+
+    resumption = await container.task_engine.resume_task(
+        decided.task_id,
+        runner_factory=_resume_workflow,
+        actor=actor,
+        background=False,
+    )
+    execution = resumption.result
     return {
         "approval": decided.model_dump(),
         "execution": {
             "status": execution["status"].value,
             "reply": execution["reply"],
+            "pending_approval": (
+                execution["pending_approval"].model_dump()
+                if execution.get("pending_approval") is not None
+                else None
+            ),
         },
     }

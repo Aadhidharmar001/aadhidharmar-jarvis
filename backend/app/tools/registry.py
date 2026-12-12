@@ -89,10 +89,12 @@ class ToolRegistry:
             tools.append(t.to_openai_tool())
         return tools
 
-    def format_tools_for_prompt(self) -> str:
+    def format_tools_for_prompt(self, allowed_names: Optional[set[str]] = None) -> str:
         lines: List[str] = []
         for t in self._tools.values():
             if t.permission_level == PermissionLevel.RESTRICTED:
+                continue
+            if allowed_names is not None and t.name not in allowed_names:
                 continue
             schema_props = t.input_model.model_json_schema().get("properties", {})
             params = ", ".join(
@@ -113,6 +115,8 @@ class ToolRegistry:
         conversation_id: str,
         approval: Optional[ApprovalRecord] = None,
         reason: Optional[str] = None,
+        approval_context: Optional[Dict[str, Any]] = None,
+        execution_idempotency_key: Optional[str] = None,
     ) -> str:
         tool = self._tools.get(tool_name)
         if not tool:
@@ -191,7 +195,13 @@ class ToolRegistry:
                 f"Action '{tool_name}' is Level 3 (RESTRICTED) and cannot be executed."
             )
 
+        tracked_idem_key: Optional[str] = None
         if decision == "require_approval":
+            context_payload: Dict[str, Any] = {
+                "task_id": task_id,
+                "conversation_id": conversation_id,
+                **(approval_context or {}),
+            }
             if approval is None:
                 default_reason = (
                     f"Host lacks container/VM execution isolation ({isolation_limitation or 'isolation disabled'}); human approval is required for '{tool_name}'."
@@ -210,6 +220,8 @@ class ToolRegistry:
                     arguments=canonical_args,
                     action_hash=action_hash,
                     reason=approval_reason,
+                    context=context_payload,
+                    execution_idempotency_key=execution_idempotency_key,
                 )
                 await self.audit.log(
                     actor=actor,
@@ -227,8 +239,71 @@ class ToolRegistry:
                     tool_name=tool_name,
                     message=f"Approval required for '{tool_name}' (approval_id={pending.id}).",
                 )
-            # Verify existing approval matches exact tool & parameters
+            # Verify existing approval matches exact tool, parameters, and execution context
             self.policy.verify_approval(approval, tool_name, canonical_args)
+            if approval.context.get("task_id") and approval.context["task_id"] != task_id:
+                raise SecurityViolationError(
+                    f"Approval '{approval.id}' task context mismatch (expected {approval.context.get('task_id')}, got {task_id})."
+                )
+            if (
+                approval.context.get("conversation_id")
+                and approval.context["conversation_id"] != conversation_id
+            ):
+                raise SecurityViolationError(
+                    f"Approval '{approval.id}' conversation context mismatch."
+                )
+            tracked_idem_key = (
+                execution_idempotency_key
+                or approval.execution_idempotency_key
+                or f"approval:{approval.id}:{action_hash}"
+            )
+        elif execution_idempotency_key:
+            tracked_idem_key = execution_idempotency_key
+
+        if tracked_idem_key:
+            acquired, existing_exec = await self.db.try_acquire_tool_execution(
+                idempotency_key=tracked_idem_key,
+                task_id=task_id,
+                approval_id=approval.id if approval else None,
+                tool_name=tool_name,
+                action_hash=action_hash,
+            )
+            if not acquired:
+                if (
+                    approval is None
+                    and existing_exec is not None
+                    and existing_exec.status == "completed"
+                    and existing_exec.result is not None
+                ):
+                    await self.audit.log(
+                        actor=actor,
+                        action="tool_execute",
+                        tool_name=tool_name,
+                        permission_level=int(tool.permission_level),
+                        parameters=canonical_args,
+                        action_hash=action_hash,
+                        decision="allowed_cached_idempotent",
+                        outcome="deduplicated",
+                        details=f"Returned idempotent cached result for {tracked_idem_key}.",
+                    )
+                    return wrap_untrusted_output(tool_name, str(existing_exec.result))
+                await self.audit.log(
+                    actor=actor,
+                    action="tool_execute",
+                    tool_name=tool_name,
+                    permission_level=int(tool.permission_level),
+                    parameters=canonical_args,
+                    action_hash=action_hash,
+                    decision="denied",
+                    outcome="duplicate_side_effect_blocked",
+                    details=(
+                        f"Blocked duplicate tool execution for idempotency_key={tracked_idem_key} "
+                        f"(existing status={existing_exec.status if existing_exec else 'unknown'})."
+                    ),
+                )
+                raise SecurityViolationError(
+                    f"Duplicate execution blocked for '{tool_name}' (idempotency_key={tracked_idem_key})."
+                )
 
         # Execute tool with timeout
         try:
@@ -237,6 +312,10 @@ class ToolRegistry:
                 timeout=tool.timeout_seconds,
             )
             result_str = str(raw_result)
+            if tracked_idem_key:
+                await self.db.complete_tool_execution(
+                    tracked_idem_key, status="completed", result=result_str
+                )
             await self.audit.log(
                 actor=actor,
                 action="tool_execute",
@@ -249,6 +328,12 @@ class ToolRegistry:
             )
             return wrap_untrusted_output(tool_name, result_str)
         except asyncio.TimeoutError as exc:
+            if tracked_idem_key:
+                await self.db.complete_tool_execution(
+                    tracked_idem_key,
+                    status="failed",
+                    error=f"Timed out after {tool.timeout_seconds}s.",
+                )
             await self.audit.log(
                 actor=actor,
                 action="tool_execute",
@@ -263,6 +348,12 @@ class ToolRegistry:
             raise ToolExecutionError(
                 f"Tool '{tool_name}' timed out after {tool.timeout_seconds}s."
             ) from exc
+        except Exception as exc:
+            if tracked_idem_key:
+                await self.db.complete_tool_execution(
+                    tracked_idem_key, status="failed", error=str(exc)
+                )
+            raise
         except SecurityViolationError:
             await self.audit.log(
                 actor=actor,

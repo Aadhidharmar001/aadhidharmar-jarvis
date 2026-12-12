@@ -66,6 +66,7 @@ def create_app(
             )
 
         app.state.jarvis = container
+        await container.task_engine.recover_interrupted_tasks()
         await container.dev_run_manager.recover_interrupted_runs()
         if settings.enable_background_scheduler:
             container.scheduler.start()
@@ -78,6 +79,7 @@ def create_app(
             yield
         finally:
             await container.dev_run_manager.shutdown()
+            await container.task_engine.shutdown()
             await container.scheduler.stop()
             await db.close()
             logger.info("JARVIS backend stopped.")

@@ -13,6 +13,7 @@ class PermissionLevel(IntEnum):
 
 
 class TaskStatus(str, Enum):
+    QUEUED = "queued"
     LISTENING = "listening"
     THINKING = "thinking"
     PLANNING = "planning"
@@ -22,6 +23,7 @@ class TaskStatus(str, Enum):
     FAILED = "failed"
     PAUSED = "paused"
     CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
 
 
 class ApprovalStatus(str, Enum):
@@ -44,6 +46,16 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=16000)
     conversation_id: Optional[str] = None
     voice_mode: bool = False
+    background: bool = False
+    idempotency_key: Optional[str] = Field(default=None, max_length=120)
+
+
+class TaskExecuteRequest(BaseModel):
+    goal: str = Field(..., min_length=1, max_length=16000)
+    conversation_id: Optional[str] = None
+    voice_mode: bool = False
+    specialist_hint: Optional[str] = Field(default=None, max_length=40)
+    idempotency_key: Optional[str] = Field(default=None, max_length=120)
 
 
 class ToolCallSummary(BaseModel):
@@ -62,11 +74,26 @@ class ApprovalRecord(BaseModel):
     tool_name: str
     arguments: Dict[str, Any] = Field(default_factory=dict)
     action_hash: str
+    context: Dict[str, Any] = Field(default_factory=dict)
+    execution_idempotency_key: Optional[str] = None
     status: ApprovalStatus
     reason: str
     decided_by: Optional[str] = None
     created_at: str
     decided_at: Optional[str] = None
+
+
+class ToolExecutionRecord(BaseModel):
+    idempotency_key: str
+    task_id: str
+    approval_id: Optional[str] = None
+    tool_name: str
+    action_hash: str
+    status: str
+    result: Optional[Any] = None
+    error: Optional[str] = None
+    created_at: str
+    completed_at: Optional[str] = None
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -78,6 +105,9 @@ class TaskRecord(BaseModel):
     id: str
     conversation_id: str
     description: str
+    interpreted_objective: Optional[str] = None
+    specialist: str = "general"
+    task_kind: str = "general"
     plan: List[str] = Field(default_factory=list)
     status: TaskStatus
     progress: int = 0
@@ -85,6 +115,11 @@ class TaskRecord(BaseModel):
     result: Optional[Any] = None
     error: Optional[str] = None
     approval_id: Optional[str] = None
+    worker_instance_id: Optional[str] = None
+    last_heartbeat_at: Optional[str] = None
+    state_snapshot: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    parent_task_id: Optional[str] = None
     created_at: str
     updated_at: str
     completed_at: Optional[str] = None
@@ -95,6 +130,8 @@ class ChatResponse(BaseModel):
     task_id: str
     reply: str
     status: TaskStatus
+    interpreted_objective: Optional[str] = None
+    queued: bool = False
     plan: List[str] = Field(default_factory=list)
     tool_calls: List[ToolCallSummary] = Field(default_factory=list)
     pending_approval: Optional[ApprovalRecord] = None
@@ -124,6 +161,7 @@ class MemoryCreateRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=4000)
     importance: int = Field(default=5, ge=1, le=10)
     expires_at: Optional[str] = None
+    source: str = Field(default="manual", max_length=40)
 
 
 class MemoryRecord(BaseModel):
@@ -132,6 +170,10 @@ class MemoryRecord(BaseModel):
     content: str
     importance: int
     expires_at: Optional[str] = None
+    source: str = "user"
+    status: str = "active"
+    superseded_by: Optional[str] = None
+    conflict_note: Optional[str] = None
     created_at: str
     updated_at: str
 

@@ -25,6 +25,7 @@ class LLMResponse:
     tool_calls: List[LLMToolCall] = field(default_factory=list)
     mode: str = "text"  # "text" | "native_tool_call" | "structured_json"
     tokens_estimated: int = 0
+    tokens_actual: Optional[int] = None
 
 
 def _safe_parse_args(raw_args: Any) -> Dict[str, Any]:
@@ -220,13 +221,18 @@ class OllamaProvider(LLMProvider):
         if not content and not parsed_calls:
             raise LLMProviderError("Ollama returned an empty response.")
 
+        prompt_tokens = int(data.get("prompt_eval_count") or 0)
+        completion_tokens = int(data.get("eval_count") or 0)
+        actual_tokens = (prompt_tokens + completion_tokens) if (prompt_tokens + completion_tokens) > 0 else None
+
         return LLMResponse(
             content=content,
             tool_calls=parsed_calls,
             mode="native_tool_call"
             if parsed_calls
             else ("structured_json" if json_schema else "text"),
-            tokens_estimated=_estimate_tokens(messages, content),
+            tokens_estimated=actual_tokens or _estimate_tokens(messages, content),
+            tokens_actual=actual_tokens,
         )
 
     async def check_health(self) -> Tuple[bool, str]:
@@ -381,13 +387,21 @@ class GeminiProvider(LLMProvider):
         if not content and not parsed_calls:
             raise LLMProviderError("Gemini returned empty response.")
 
+        usage_meta = data.get("usageMetadata") or {}
+        total_tok = int(
+            usage_meta.get("totalTokenCount")
+            or (int(usage_meta.get("promptTokenCount") or 0) + int(usage_meta.get("candidatesTokenCount") or 0))
+        )
+        actual_tokens = total_tok if total_tok > 0 else None
+
         return LLMResponse(
             content=content,
             tool_calls=parsed_calls,
             mode="native_tool_call"
             if parsed_calls
             else ("structured_json" if json_schema else "text"),
-            tokens_estimated=_estimate_tokens(messages, content),
+            tokens_estimated=actual_tokens or _estimate_tokens(messages, content),
+            tokens_actual=actual_tokens,
         )
 
     async def check_health(self) -> Tuple[bool, str]:
@@ -483,13 +497,20 @@ class OpenAIProvider(LLMProvider):
                 )
             )
         content = str(msg.get("content") or "")
+        usage = data.get("usage") or {}
+        total_tok = int(
+            usage.get("total_tokens")
+            or (int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0))
+        )
+        actual_tokens = total_tok if total_tok > 0 else None
         return LLMResponse(
             content=content,
             tool_calls=parsed_calls,
             mode="native_tool_call"
             if parsed_calls
             else ("structured_json" if json_schema else "text"),
-            tokens_estimated=_estimate_tokens(messages, content),
+            tokens_estimated=actual_tokens or _estimate_tokens(messages, content),
+            tokens_actual=actual_tokens,
         )
 
     async def check_health(self) -> Tuple[bool, str]:

@@ -60,9 +60,10 @@ JARVIS is a modular, extensible, security-first Personal Autonomous AI Operating
 
 - `conversations`: `id (TEXT PK)`, `title`, `created_at`, `updated_at`
 - `messages`: `id (TEXT PK)`, `conversation_id (FK)`, `role (user|assistant|system|tool)`, `content`, `metadata_json`, `created_at`
-- `tasks`: `id (TEXT PK)`, `conversation_id`, `description`, `plan_json`, `status (listening|thinking|planning|executing|waiting_for_approval|completed|failed|paused|cancelled)`, `progress (INT)`, `tool_calls_json`, `result_json`, `error`, `approval_id`, `created_at`, `updated_at`, `completed_at`
-- `approvals`: `id (TEXT PK)`, `task_id`, `conversation_id`, `tool_name`, `arguments_json`, `action_hash (TEXT)`, `status (pending|approved|rejected|expired)`, `reason`, `decided_by`, `created_at`, `decided_at`
-- `memories`: `id (TEXT PK)`, `category (preference|project|instruction|summary|fact|active_task)`, `content`, `importance (INT)`, `expires_at`, `created_at`, `updated_at`
+- `tasks`: `id (TEXT PK)`, `conversation_id`, `description`, `interpreted_objective`, `specialist`, `task_kind`, `plan_json`, `status (listening|thinking|planning|executing|waiting_for_approval|completed|failed|paused|cancelled|queued|interrupted)`, `progress (INT)`, `tool_calls_json`, `result_json`, `error`, `approval_id`, `worker_instance_id`, `last_heartbeat_at`, `state_json`, `idempotency_key`, `parent_task_id`, `created_at`, `updated_at`, `completed_at`
+- `approvals`: `id (TEXT PK)`, `task_id`, `conversation_id`, `tool_name`, `arguments_json`, `action_hash (TEXT)`, `context_json`, `execution_idempotency_key`, `status (pending|approved|rejected|expired)`, `reason`, `decided_by`, `created_at`, `decided_at`
+- `tool_executions`: `idempotency_key (TEXT PK)`, `task_id`, `approval_id`, `tool_name`, `action_hash`, `status`, `result_json`, `error`, `created_at`, `completed_at`
+- `memories`: `id (TEXT PK)`, `category (preference|project|instruction|summary|fact|active_task)`, `content`, `importance (INT)`, `expires_at`, `embedding_json`, `source`, `status (active|superseded|expired)`, `superseded_by`, `conflict_note`, `created_at`, `updated_at`
 - `audit_logs`: `id (TEXT PK)`, `timestamp`, `actor`, `action`, `tool_name`, `permission_level`, `parameters_json`, `action_hash`, `decision (allowed|denied|approval_required|approved|rejected)`, `outcome`, `details`
 - `settings`: `key (TEXT PK)`, `value_json`, `updated_at`
 - `workspace_projects`: `id (TEXT PK)`, `name (UNIQUE)`, `root_path`, `description`, `autonomy_mode (manual|authorized_workspace)`, `private_local_only (INT)`, `last_test_status`, `last_test_summary`, `created_at`, `updated_at`
@@ -93,20 +94,22 @@ JARVIS is a modular, extensible, security-first Personal Autonomous AI Operating
 
 - `GET /api/health` — System health, DB status, active LLM provider & connectivity.
 - `GET /api/execution/status` — Host execution isolation capability, active Win32/cgroup limits, and honest limitations.
-- `POST /api/chat` — Send message, run LangGraph workflow, return response, task state, and any pending approval.
+- `POST /api/chat` — Send message, run LangGraph workflow (sync or `background: true` with optional `idempotency_key`), return response/queued task, interpreted objective, plan, tool activity, and any pending approval.
 - `GET /api/conversations` / `GET /api/conversations/{id}/messages` — Persistent conversation history.
-- `GET /api/tasks` / `GET /api/tasks/{id}` / `POST /api/tasks/{id}/cancel` — Task tracking & control.
-- `GET /api/approvals` / `POST /api/approvals/{id}/decide` — List pending approvals and approve/reject with exact parameter hash verification (resumes paused `DevRun` tasks automatically).
+- `GET /api/tasks` / `GET /api/tasks/{id}` / `POST /api/tasks/execute` / `POST /api/tasks/{id}/cancel` — Durable universal task scheduling, tracking, and genuine coroutine/subprocess cancellation.
+- `GET /api/approvals` / `POST /api/approvals/{id}/decide` — List pending approvals and approve/reject with exact parameter hash verification, idempotency ledger protection, and full multi-step checkpoint resumption.
+- `GET /api/events` — Server-Sent Events stream delivering real-time active task progress, unread notifications, and pending approvals to the PWA.
 - `GET /api/tools` — List registered tools, schemas, and permission levels (`develop_project`, workspace tools, and assistant/system tools).
 - `GET /api/projects` / `POST /api/projects` / `GET /api/projects/{id}` / `PATCH /api/projects/{id}` — Workspace project creation, file tree inspection, and autonomy/privacy configuration.
 - `POST /api/projects/{id}/develop` / `GET /api/projects/{id}/runs` / `GET /api/dev-runs/{run_id}` / `POST /api/dev-runs/{run_id}/cancel` — Start durable background `DevAgent` builds, poll real persisted state, and cancel active builds cleanly.
 - `GET /api/router/status` — Inspect hybrid model router mode, daily cloud token budget, and per-provider token consumption.
-- `GET /api/memory` / `POST /api/memory` / `DELETE /api/memory/{id}` — Personal memory management.
+- `GET /api/memory` / `POST /api/memory` / `POST /api/memory/{id}/restore` / `DELETE /api/memory/{id}` — Personal memory management with provenance tracking, conflict history, and expiration pruning.
 - `GET /api/settings` / `PUT /api/settings` — Provider, model, voice, and hybrid routing configuration.
 - `GET /api/audit` — Recent security audit log entries.
 - `POST /api/voice/synthesize` & `POST /api/voice/transcribe` — Backend voice capability status & hooks.
 
 ## 7. Implemented Capabilities & Open-Source Architectural Influences
+- **Universal Task Engine & Intelligence Core**: `UniversalTaskEngine` provides shared async execution across all specialist domains (`research`, `coding`, `computer`, `assistant`, `general`) with worker ownership (`worker_instance_id`), heartbeats, genuine cancellation, startup `interrupted` recovery, idempotent external side-effect ledger (`tool_executions`), structured request classification (`classify_request`), bounded specialist handoffs, and privacy-aware local-to-cloud fallback (`HybridModelRouter`).
 - **Autonomous Software Development Engine**: Combines `WorkspaceManager`, `ControlledCommandRunner`, `HybridModelRouter`, `DevAgent`, and the Dashboard **Dev** tab to plan, scaffold, patch, lint, test, debug, and verify live FastAPI/Python applications.
 - **Open-Source Patterns Adopted**:
   - **Native Tool Calling & Strict Schema Repair** (inspired by `ollama-agent` and LangGraph tool-calling agents): prefers native `tool_calls` from Ollama/Gemini/OpenAI with Pydantic validation and bounded correction turns instead of fragile regex-only output scraping or `eval()`.

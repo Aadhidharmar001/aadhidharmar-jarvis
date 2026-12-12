@@ -7,13 +7,15 @@ from fastapi import Request
 from pydantic import BaseModel, Field
 
 from app.agents.dev_agent import DevAgent
+from app.agents.specialists import classify_request
 from app.core.config import Settings
 from app.database.sqlite import SQLiteDatabase
 from app.execution.runner import ControlledCommandRunner
 from app.memory.embeddings import EmbeddingService
+from app.memory.extractor import auto_extract_and_store
 from app.memory.rag import DocumentRAGService
 from app.memory.store import MemoryStore
-from app.models.schemas import PermissionLevel
+from app.models.schemas import PermissionLevel, TaskRecord, TaskStatus
 from app.security.audit import AuditLogger
 from app.security.policy import SecurityPolicy
 from app.services.briefing import BriefingService
@@ -22,6 +24,7 @@ from app.services.google_workspace import GoogleWorkspaceClient
 from app.services.llm_provider import LLMProvider, build_llm_provider
 from app.services.model_router import HybridModelRouter, RoutingDecision
 from app.services.scheduler import ProactiveScheduler
+from app.services.task_engine import TaskSubmissionResult, UniversalTaskEngine
 from app.tools.assistant_tools import register_assistant_tools
 from app.tools.browser_tools import register_browser_tools
 from app.tools.builtin_tools import register_builtin_tools
@@ -70,8 +73,14 @@ class JarvisContainer:
         )
         self.policy = SecurityPolicy()
         self.audit = AuditLogger(db)
+        self.memory_store.audit = self.audit
         self.workspace_manager = WorkspaceManager(settings=settings, db=db)
         self.command_runner = ControlledCommandRunner(settings=settings)
+        self.task_engine = UniversalTaskEngine(
+            db=db,
+            audit=self.audit,
+            command_runner=self.command_runner,
+        )
         self.model_router = HybridModelRouter(
             settings=settings, db=db, audit=self.audit
         )
@@ -191,15 +200,33 @@ class JarvisContainer:
             llm_override=self._llm_override,
         )
 
-    def build_workflow(self, llm_override: Optional[LLMProvider] = None) -> JarvisWorkflow:
+    def build_workflow(
+        self,
+        llm_override: Optional[LLMProvider] = None,
+        *,
+        routing_decision: Optional[RoutingDecision] = None,
+        task_complexity: str = "standard",
+        private_local_only: bool = False,
+    ) -> JarvisWorkflow:
         return JarvisWorkflow(
             db=self.db,
             memory_store=self.memory_store,
             tool_registry=self.tool_registry,
-            llm=llm_override or self.get_llm(),
+            llm=llm_override or (routing_decision.llm if routing_decision else self.get_llm()),
             rag_service=self.rag_service,
             temperature=self.runtime_temperature,
             max_tool_calls=self.settings.max_tool_calls_per_turn,
+            model_router=self.model_router,
+            routing_decision=routing_decision,
+            routing_context={
+                "runtime_provider": self.runtime_provider,
+                "runtime_model": self.runtime_model,
+                "routing_mode": self.runtime_routing_mode,
+                "cloud_enabled": self.runtime_cloud_enabled,
+                "daily_budget": self.runtime_cloud_budget,
+                "task_complexity": task_complexity,
+                "private_local_only": private_local_only,
+            },
         )
 
     def build_dev_agent(self, llm_override: Optional[LLMProvider] = None) -> DevAgent:
@@ -212,6 +239,100 @@ class JarvisContainer:
             max_steps=self.settings.max_dev_steps_per_run,
             max_debug_iterations=self.settings.max_debug_iterations,
         )
+
+    async def execute_conversation_task(
+        self,
+        *,
+        conversation_id: str,
+        user_message: str,
+        actor: str,
+        specialist_hint: Optional[str] = None,
+        background: bool = False,
+        idempotency_key: Optional[str] = None,
+    ) -> tuple[TaskSubmissionResult, Optional[RoutingDecision]]:
+        """
+        Execute a general or specialist conversation workflow through the shared
+        `UniversalTaskEngine`, supporting both sync and durable background runs.
+        """
+        base_llm = self.get_llm()
+        classification = await classify_request(base_llm, user_message)
+        chosen_specialist = (
+            specialist_hint.strip().lower()
+            if specialist_hint and specialist_hint.strip()
+            else classification.specialist
+        )
+        routing_holder: Dict[str, Optional[RoutingDecision]] = {"decision": None}
+
+        async def _run_turn(tracked_task: TaskRecord, cancel_event: object) -> Dict[str, object]:
+            routing = await self.select_llm_for_task(
+                task_complexity=classification.complexity,
+                messages=[{"role": "user", "content": user_message}],
+            )
+            routing_holder["decision"] = routing
+            workflow = self.build_workflow(
+                llm_override=routing.llm,
+                routing_decision=routing,
+                task_complexity=classification.complexity,
+            )
+            result = await workflow.run(
+                conversation_id=conversation_id,
+                task_id=tracked_task.id,
+                user_message=user_message,
+                actor=actor,
+                cancel_event=cancel_event,  # type: ignore[arg-type]
+                specialist_hint=specialist_hint,
+                classification=classification.model_dump(),
+            )
+            if workflow.last_routing is not None:
+                routing_holder["decision"] = workflow.last_routing
+            return result
+
+        submission = await self.task_engine.submit_task(
+            conversation_id=conversation_id,
+            description=user_message[:200],
+            runner_factory=_run_turn,
+            interpreted_objective=classification.interpreted_objective or user_message[:300],
+            specialist=chosen_specialist,
+            task_kind="assistant" if chosen_specialist == "general" else chosen_specialist,
+            idempotency_key=idempotency_key,
+            initial_status=TaskStatus.QUEUED if background else TaskStatus.THINKING,
+            actor=actor,
+            background=background,
+        )
+        return submission, routing_holder["decision"]
+
+    async def start_autonomous_task(
+        self,
+        *,
+        goal: str,
+        actor: str,
+        conversation_id: Optional[str] = None,
+        specialist_hint: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> TaskRecord:
+        """
+        Persist user input, extract trusted user memories, and start a durable
+        background workflow task via `UniversalTaskEngine`.
+        """
+        conv = None
+        if conversation_id:
+            conv = await self.db.get_conversation(conversation_id)
+        if conv is None:
+            conv = await self.db.create_conversation(title=goal[:60] or "Autonomous Task")
+
+        await self.db.add_message(conversation_id=conv.id, role="user", content=goal)
+        if self.settings.auto_extract_memories:
+            await auto_extract_and_store(goal, self.memory_store)
+
+        submission, _ = await self.execute_conversation_task(
+            conversation_id=conv.id,
+            user_message=goal,
+            actor=actor,
+            specialist_hint=specialist_hint,
+            background=True,
+            idempotency_key=idempotency_key,
+        )
+        return submission.task
 
 
 def get_container(request: Request) -> JarvisContainer:

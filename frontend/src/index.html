@@ -105,6 +105,10 @@
             placeholder="Command JARVIS: telemetry, web research, Playwright browser, Python sandbox, or desktop control..."
             required
           ></textarea>
+          <label class="toggle-row" title="Execute task asynchronously in background while tracking live progress" style="font-size: 11px; white-space: nowrap;">
+            <input type="checkbox" id="bgTaskToggle" />
+            <span>Async</span>
+          </label>
           <button type="submit" id="sendBtn" class="btn-primary">Send</button>
         </form>
       </section>
@@ -116,7 +120,9 @@
             Approvals <span id="approvalBadge" class="badge hidden">0</span>
           </button>
           <button class="tab-btn" data-tab="dev">Dev</button>
-          <button class="tab-btn" data-tab="tasks">Tasks</button>
+          <button class="tab-btn" data-tab="tasks">
+            Tasks <span id="tasksBadge" class="badge hidden">0</span>
+          </button>
           <button class="tab-btn" data-tab="memory">Memory</button>
           <button class="tab-btn" data-tab="knowledge">RAG</button>
           <button class="tab-btn" data-tab="ops">
@@ -178,6 +184,10 @@
             <input id="memoryContent" type="text" placeholder="Add personal memory..." required />
             <button type="submit" class="btn-small">Save</button>
           </form>
+          <label class="toggle-row" style="font-size: 11px; margin-bottom: 6px;">
+            <input type="checkbox" id="showInactiveMemories" />
+            <span>Show superseded &amp; expired history</span>
+          </label>
           <div id="memoryList" class="scroll-list"></div>
         </div>
 

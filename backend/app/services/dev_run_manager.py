@@ -109,6 +109,10 @@ class DevRunManager:
                 conversation_id=conv_id,
                 description=f"[{proj.name}] {goal[:180]}",
                 status=TaskStatus.PLANNING,
+                interpreted_objective=goal[:500],
+                specialist="coding",
+                task_kind="dev_run",
+                worker_instance_id=c.task_engine.worker_instance_id,
             )
             requires_app = detect_requires_app_verification(goal, proj_root)
             run_rec = await c.db.create_dev_run(
@@ -171,7 +175,13 @@ class DevRunManager:
                 finally:
                     self._tasks.pop(run_rec.id, None)
                     self._cancel_events.pop(run_rec.id, None)
+                    c.task_engine.unregister_external_task(task.id)
 
+            c.task_engine.register_external_task(
+                task.id,
+                cancel_hook=lambda _tid, act: self.cancel_run(run_rec.id, actor=act),
+                cancel_event=cancel_ev,
+            )
             bg_task = asyncio.create_task(_runner(), name=f"jarvis-dev-run-{run_rec.id}")
             self._tasks[run_rec.id] = bg_task
             return run_rec
@@ -316,7 +326,20 @@ class DevRunManager:
             finally:
                 self._tasks.pop(run.id, None)
                 self._cancel_events.pop(run.id, None)
+                if run.task_id:
+                    c.task_engine.unregister_external_task(run.task_id)
 
+        if run.task_id:
+            await c.db.update_task(
+                run.task_id,
+                worker_instance_id=c.task_engine.worker_instance_id,
+                last_heartbeat_at=utc_now_iso(),
+            )
+            c.task_engine.register_external_task(
+                run.task_id,
+                cancel_hook=lambda _tid, act: self.cancel_run(run.id, actor=act),
+                cancel_event=cancel_ev,
+            )
         bg_task = asyncio.create_task(_resume_runner(), name=f"jarvis-dev-resume-{run.id}")
         self._tasks[run.id] = bg_task
         assert queued is not None

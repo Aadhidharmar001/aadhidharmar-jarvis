@@ -5,10 +5,11 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from app.core.config import Settings
+from app.core.exceptions import LLMProviderError
 from app.database.sqlite import SQLiteDatabase
 from app.security.audit import AuditLogger
 from app.security.validation import contains_secret
-from app.services.llm_provider import LLMProvider, build_llm_provider
+from app.services.llm_provider import LLMProvider, LLMResponse, build_llm_provider
 
 
 @dataclass
@@ -120,13 +121,13 @@ class HybridModelRouter:
             should_use_cloud = True
             reason = "user_cloud_preferred"
         elif cloud_allowed and mode == "hybrid_auto" and (
-            local_failed or task_complexity == "complex_dev"
+            local_failed or task_complexity in ("complex", "complex_dev")
         ):
             should_use_cloud = True
             reason = (
                 "hybrid_escalation_local_failed"
                 if local_failed
-                else "hybrid_escalation_complex_dev"
+                else f"hybrid_escalation_{task_complexity}"
             )
 
         if should_use_cloud and cloud_candidate:
@@ -170,4 +171,81 @@ class HybridModelRouter:
 
     async def record_tokens(self, provider: str, tokens_estimated: int) -> None:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        await self.db.record_model_usage(today, provider, tokens_estimated)
+        await self.db.record_model_usage(today, provider, max(0, int(tokens_estimated)))
+
+    async def generate_with_fallback(
+        self,
+        *,
+        decision: RoutingDecision,
+        messages: List[Dict[str, str]],
+        runtime_provider: str,
+        runtime_model: str,
+        routing_mode: str,
+        cloud_enabled: bool,
+        daily_budget: int,
+        task_complexity: str = "standard",
+        private_local_only: bool = False,
+        tools: Optional[List[Dict[str, object]]] = None,
+        temperature: float = 0.2,
+        json_schema: Optional[Dict[str, object]] = None,
+    ) -> tuple[LLMResponse, RoutingDecision]:
+        """
+        Invoke the selected provider, record actual/estimated tokens, and perform
+        privacy-aware local-to-cloud escalation ONLY when permitted by policy.
+        """
+        try:
+            resp = await decision.llm.generate_with_tools(
+                messages,
+                tools=tools,  # type: ignore[arg-type]
+                temperature=temperature,
+                json_schema=json_schema,  # type: ignore[arg-type]
+            )
+            await self.record_tokens(decision.provider_name, resp.tokens_estimated)
+            return resp, decision
+        except LLMProviderError as primary_exc:
+            if decision.reason == "test_or_explicit_override" or decision.used_cloud:
+                raise
+
+            fallback = await self.select_provider(
+                runtime_provider=runtime_provider,
+                runtime_model=runtime_model,
+                routing_mode=routing_mode,
+                cloud_enabled=cloud_enabled,
+                daily_budget=daily_budget,
+                task_complexity=task_complexity,
+                private_local_only=private_local_only,
+                messages=messages,
+                local_failed=True,
+                llm_override=None,
+            )
+            if not fallback.used_cloud:
+                await self.audit.log(
+                    actor="model_router",
+                    action="model_fallback",
+                    decision="denied",
+                    outcome="fallback_blocked",
+                    details=(
+                        f"Local provider '{decision.provider_name}/{decision.model_name}' failed "
+                        f"and cloud fallback was blocked ({fallback.reason}): {str(primary_exc)[:200]}"
+                    ),
+                )
+                raise
+
+            await self.audit.log(
+                actor="model_router",
+                action="model_fallback",
+                decision="allowed",
+                outcome="escalated_cloud",
+                details=(
+                    f"Escalated failed local '{decision.provider_name}/{decision.model_name}' -> "
+                    f"'{fallback.provider_name}/{fallback.model_name}' ({fallback.reason})."
+                ),
+            )
+            resp = await fallback.llm.generate_with_tools(
+                messages,
+                tools=tools,  # type: ignore[arg-type]
+                temperature=temperature,
+                json_schema=json_schema,  # type: ignore[arg-type]
+            )
+            await self.record_tokens(fallback.provider_name, resp.tokens_estimated)
+            return resp, fallback

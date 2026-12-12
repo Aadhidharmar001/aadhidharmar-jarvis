@@ -25,6 +25,7 @@ from app.models.schemas import (
     TaskRecord,
     TaskStatus,
     ToolCallSummary,
+    ToolExecutionRecord,
     WorkspaceProjectRecord,
 )
 
@@ -50,11 +51,48 @@ class SQLiteDatabase:
         await self._conn.execute("PRAGMA foreign_keys=ON;")
         schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")
         await self._conn.executescript(schema_sql)
-        # Safe lightweight migration for Milestone 3 vector memory embeddings
+        # Safe lightweight migrations across all tables for backward compatibility
         async with self._conn.execute("PRAGMA table_info(memories)") as cur:
-            cols = {row["name"] for row in await cur.fetchall()}
-        if "embedding_json" not in cols:
-            await self._conn.execute("ALTER TABLE memories ADD COLUMN embedding_json TEXT")
+            mem_cols = {row["name"] for row in await cur.fetchall()}
+        for col_name, col_def in (
+            ("embedding_json", "TEXT"),
+            ("source", "TEXT NOT NULL DEFAULT 'user'"),
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("superseded_by", "TEXT"),
+            ("conflict_note", "TEXT"),
+        ):
+            if col_name not in mem_cols:
+                await self._conn.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_def}")
+
+        async with self._conn.execute("PRAGMA table_info(tasks)") as cur:
+            task_cols = {row["name"] for row in await cur.fetchall()}
+        for col_name, col_def in (
+            ("interpreted_objective", "TEXT"),
+            ("specialist", "TEXT NOT NULL DEFAULT 'general'"),
+            ("task_kind", "TEXT NOT NULL DEFAULT 'general'"),
+            ("worker_instance_id", "TEXT"),
+            ("last_heartbeat_at", "TEXT"),
+            ("state_json", "TEXT"),
+            ("idempotency_key", "TEXT"),
+            ("parent_task_id", "TEXT"),
+        ):
+            if col_name not in task_cols:
+                await self._conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC)"
+        )
+        await self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key) WHERE idempotency_key IS NOT NULL"
+        )
+
+        async with self._conn.execute("PRAGMA table_info(approvals)") as cur:
+            ap_cols = {row["name"] for row in await cur.fetchall()}
+        for col_name, col_def in (
+            ("context_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("execution_idempotency_key", "TEXT"),
+        ):
+            if col_name not in ap_cols:
+                await self._conn.execute(f"ALTER TABLE approvals ADD COLUMN {col_name} {col_def}")
 
         # Safe lightweight migrations for durable DevRun state tracking
         async with self._conn.execute("PRAGMA table_info(dev_runs)") as cur:
@@ -185,27 +223,61 @@ class SQLiteDatabase:
         description: str,
         status: TaskStatus = TaskStatus.THINKING,
         plan: Optional[List[str]] = None,
+        *,
+        interpreted_objective: Optional[str] = None,
+        specialist: str = "general",
+        task_kind: str = "general",
+        worker_instance_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        parent_task_id: Optional[str] = None,
     ) -> TaskRecord:
         tid = str(uuid.uuid4())
         now = utc_now_iso()
+        hb = now if worker_instance_id else None
         await self.conn.execute(
             """
             INSERT INTO tasks (
-                id, conversation_id, description, plan_json, status, progress,
-                tool_calls_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, conversation_id, description, interpreted_objective, specialist,
+                task_kind, plan_json, status, progress, tool_calls_json,
+                worker_instance_id, last_heartbeat_at, idempotency_key, parent_task_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (tid, conversation_id, description, json.dumps(plan or []), status.value, 0, "[]", now, now),
+            (
+                tid,
+                conversation_id,
+                description,
+                interpreted_objective,
+                specialist,
+                task_kind,
+                json.dumps(plan or []),
+                status.value,
+                0,
+                "[]",
+                worker_instance_id,
+                hb,
+                idempotency_key,
+                parent_task_id,
+                now,
+                now,
+            ),
         )
         await self.conn.commit()
         return TaskRecord(
             id=tid,
             conversation_id=conversation_id,
             description=description,
+            interpreted_objective=interpreted_objective,
+            specialist=specialist,
+            task_kind=task_kind,
             plan=plan or [],
             status=status,
             progress=0,
             tool_calls=[],
+            worker_instance_id=worker_instance_id,
+            last_heartbeat_at=hb,
+            idempotency_key=idempotency_key,
+            parent_task_id=parent_task_id,
             created_at=now,
             updated_at=now,
         )
@@ -215,12 +287,19 @@ class SQLiteDatabase:
         task_id: str,
         *,
         status: Optional[TaskStatus] = None,
+        interpreted_objective: Optional[str] = None,
+        specialist: Optional[str] = None,
+        task_kind: Optional[str] = None,
         plan: Optional[List[str]] = None,
         progress: Optional[int] = None,
         tool_calls: Optional[List[ToolCallSummary]] = None,
         result: Optional[Any] = None,
         error: Optional[str] = None,
         approval_id: Optional[str] = None,
+        worker_instance_id: Optional[str] = None,
+        last_heartbeat_at: Optional[str] = None,
+        state_snapshot: Optional[Dict[str, Any]] = None,
+        clear_state_snapshot: bool = False,
         completed_at: Optional[str] = None,
     ) -> Optional[TaskRecord]:
         existing = await self.get_task(task_id)
@@ -229,6 +308,13 @@ class SQLiteDatabase:
 
         now = utc_now_iso()
         new_status = status.value if status else existing.status.value
+        new_obj = (
+            interpreted_objective
+            if interpreted_objective is not None
+            else existing.interpreted_objective
+        )
+        new_spec = specialist if specialist is not None else existing.specialist
+        new_kind = task_kind if task_kind is not None else existing.task_kind
         new_plan = json.dumps(plan if plan is not None else existing.plan)
         new_progress = progress if progress is not None else existing.progress
         new_tools = json.dumps(
@@ -241,23 +327,49 @@ class SQLiteDatabase:
         )
         new_error = error if error is not None else existing.error
         new_approval_id = approval_id if approval_id is not None else existing.approval_id
+        new_worker = (
+            worker_instance_id
+            if worker_instance_id is not None
+            else existing.worker_instance_id
+        )
+        new_hb = (
+            last_heartbeat_at
+            if last_heartbeat_at is not None
+            else (now if new_status in ("queued", "thinking", "planning", "executing") else existing.last_heartbeat_at)
+        )
+        if clear_state_snapshot:
+            new_state_json = None
+        elif state_snapshot is not None:
+            new_state_json = json.dumps(state_snapshot)
+        elif existing.state_snapshot is not None:
+            new_state_json = json.dumps(existing.state_snapshot)
+        else:
+            new_state_json = None
         new_completed = completed_at if completed_at is not None else existing.completed_at
 
         await self.conn.execute(
             """
             UPDATE tasks SET
-                status = ?, plan_json = ?, progress = ?, tool_calls_json = ?,
-                result_json = ?, error = ?, approval_id = ?, updated_at = ?, completed_at = ?
+                status = ?, interpreted_objective = ?, specialist = ?, task_kind = ?,
+                plan_json = ?, progress = ?, tool_calls_json = ?, result_json = ?,
+                error = ?, approval_id = ?, worker_instance_id = ?, last_heartbeat_at = ?,
+                state_json = ?, updated_at = ?, completed_at = ?
             WHERE id = ?
             """,
             (
                 new_status,
+                new_obj,
+                new_spec,
+                new_kind,
                 new_plan,
                 new_progress,
                 new_tools,
                 new_result,
                 new_error,
                 new_approval_id,
+                new_worker,
+                new_hb,
+                new_state_json,
                 now,
                 new_completed,
                 task_id,
@@ -267,10 +379,14 @@ class SQLiteDatabase:
         return await self.get_task(task_id)
 
     def _row_to_task(self, r: aiosqlite.Row) -> TaskRecord:
+        keys = r.keys()
         return TaskRecord(
             id=r["id"],
             conversation_id=r["conversation_id"],
             description=r["description"],
+            interpreted_objective=r["interpreted_objective"] if "interpreted_objective" in keys else None,
+            specialist=r["specialist"] if "specialist" in keys and r["specialist"] else "general",
+            task_kind=r["task_kind"] if "task_kind" in keys and r["task_kind"] else "general",
             plan=json.loads(r["plan_json"] or "[]"),
             status=TaskStatus(r["status"]),
             progress=r["progress"],
@@ -278,6 +394,13 @@ class SQLiteDatabase:
             result=json.loads(r["result_json"]) if r["result_json"] else None,
             error=r["error"],
             approval_id=r["approval_id"],
+            worker_instance_id=r["worker_instance_id"] if "worker_instance_id" in keys else None,
+            last_heartbeat_at=r["last_heartbeat_at"] if "last_heartbeat_at" in keys else None,
+            state_snapshot=json.loads(r["state_json"])
+            if ("state_json" in keys and r["state_json"])
+            else None,
+            idempotency_key=r["idempotency_key"] if "idempotency_key" in keys else None,
+            parent_task_id=r["parent_task_id"] if "parent_task_id" in keys else None,
             created_at=r["created_at"],
             updated_at=r["updated_at"],
             completed_at=r["completed_at"],
@@ -288,6 +411,14 @@ class SQLiteDatabase:
             row = await cur.fetchone()
             return self._row_to_task(row) if row else None
 
+    async def get_task_by_idempotency_key(self, idempotency_key: str) -> Optional[TaskRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM tasks WHERE idempotency_key = ? LIMIT 1",
+            (idempotency_key,),
+        ) as cur:
+            row = await cur.fetchone()
+            return self._row_to_task(row) if row else None
+
     async def list_tasks(self, limit: int = 30) -> List[TaskRecord]:
         async with self.conn.execute(
             "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
@@ -295,7 +426,65 @@ class SQLiteDatabase:
             rows = await cur.fetchall()
             return [self._row_to_task(r) for r in rows]
 
-    # --- Approvals ---
+    async def list_active_tasks(self, limit: int = 50) -> List[TaskRecord]:
+        async with self.conn.execute(
+            """
+            SELECT * FROM tasks
+            WHERE status IN ('queued', 'thinking', 'planning', 'executing', 'waiting_for_approval')
+            ORDER BY updated_at DESC LIMIT ?
+            """,
+            (limit,),
+        ) as cur:
+            rows = await cur.fetchall()
+            return [self._row_to_task(r) for r in rows]
+
+    async def touch_task_heartbeat(self, task_id: str, worker_instance_id: str) -> None:
+        now = utc_now_iso()
+        await self.conn.execute(
+            """
+            UPDATE tasks SET last_heartbeat_at = ?, updated_at = ?
+            WHERE id = ? AND worker_instance_id = ?
+              AND status IN ('queued', 'thinking', 'planning', 'executing')
+            """,
+            (now, now, task_id, worker_instance_id),
+        )
+        await self.conn.commit()
+
+    async def mark_interrupted_tasks(self, current_worker_id: str) -> int:
+        """
+        Detect tasks owned by a previous process (or active without live worker) on startup
+        and transition active states to `interrupted` while preserving pending approvals.
+        """
+        now = utc_now_iso()
+        async with self.conn.execute(
+            """
+            SELECT id FROM tasks
+            WHERE status IN ('queued', 'thinking', 'planning', 'executing')
+              AND (worker_instance_id IS NULL OR worker_instance_id != ?)
+            """,
+            (current_worker_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        count = 0
+        msg = "Backend restarted while task was active; marked interrupted (uncertain external actions will not auto-replay)."
+        for row in rows:
+            await self.conn.execute(
+                """
+                UPDATE tasks SET
+                    status = 'interrupted',
+                    error = ?,
+                    updated_at = ?,
+                    completed_at = ?
+                WHERE id = ?
+                """,
+                (msg, now, now, row["id"]),
+            )
+            count += 1
+        if count:
+            await self.conn.commit()
+        return count
+
+    # --- Approvals & Execution Idempotency ---
 
     async def create_approval(
         self,
@@ -305,15 +494,20 @@ class SQLiteDatabase:
         arguments: Dict[str, Any],
         action_hash: str,
         reason: str,
+        *,
+        context: Optional[Dict[str, Any]] = None,
+        execution_idempotency_key: Optional[str] = None,
     ) -> ApprovalRecord:
         aid = str(uuid.uuid4())
         now = utc_now_iso()
+        ctx_json = json.dumps(context or {}, sort_keys=True)
         await self.conn.execute(
             """
             INSERT INTO approvals (
                 id, task_id, conversation_id, tool_name, arguments_json,
-                action_hash, status, reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                action_hash, context_json, execution_idempotency_key,
+                status, reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 aid,
@@ -322,6 +516,8 @@ class SQLiteDatabase:
                 tool_name,
                 json.dumps(arguments, sort_keys=True),
                 action_hash,
+                ctx_json,
+                execution_idempotency_key,
                 ApprovalStatus.PENDING.value,
                 reason,
                 now,
@@ -335,12 +531,15 @@ class SQLiteDatabase:
             tool_name=tool_name,
             arguments=arguments,
             action_hash=action_hash,
+            context=context or {},
+            execution_idempotency_key=execution_idempotency_key,
             status=ApprovalStatus.PENDING,
             reason=reason,
             created_at=now,
         )
 
     def _row_to_approval(self, r: aiosqlite.Row) -> ApprovalRecord:
+        keys = r.keys()
         return ApprovalRecord(
             id=r["id"],
             task_id=r["task_id"],
@@ -348,6 +547,8 @@ class SQLiteDatabase:
             tool_name=r["tool_name"],
             arguments=json.loads(r["arguments_json"] or "{}"),
             action_hash=r["action_hash"],
+            context=json.loads(r["context_json"] or "{}") if "context_json" in keys else {},
+            execution_idempotency_key=r["execution_idempotency_key"] if "execution_idempotency_key" in keys else None,
             status=ApprovalStatus(r["status"]),
             reason=r["reason"],
             decided_by=r["decided_by"],
@@ -389,7 +590,90 @@ class SQLiteDatabase:
         await self.conn.commit()
         return await self.get_approval(approval_id)
 
+    def _row_to_tool_exec(self, r: aiosqlite.Row) -> ToolExecutionRecord:
+        return ToolExecutionRecord(
+            idempotency_key=r["idempotency_key"],
+            task_id=r["task_id"],
+            approval_id=r["approval_id"],
+            tool_name=r["tool_name"],
+            action_hash=r["action_hash"],
+            status=r["status"],
+            result=json.loads(r["result_json"]) if r["result_json"] else None,
+            error=r["error"],
+            created_at=r["created_at"],
+            completed_at=r["completed_at"],
+        )
+
+    async def get_tool_execution(self, idempotency_key: str) -> Optional[ToolExecutionRecord]:
+        async with self.conn.execute(
+            "SELECT * FROM tool_executions WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ) as cur:
+            row = await cur.fetchone()
+            return self._row_to_tool_exec(row) if row else None
+
+    async def try_acquire_tool_execution(
+        self,
+        *,
+        idempotency_key: str,
+        task_id: str,
+        approval_id: Optional[str],
+        tool_name: str,
+        action_hash: str,
+    ) -> tuple[bool, Optional[ToolExecutionRecord]]:
+        """Atomically acquire idempotency lock in SQLite so external side effects cannot run twice."""
+        now = utc_now_iso()
+        cur = await self.conn.execute(
+            """
+            INSERT INTO tool_executions (
+                idempotency_key, task_id, approval_id, tool_name, action_hash, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, 'in_progress', ?)
+            ON CONFLICT(idempotency_key) DO NOTHING
+            """,
+            (idempotency_key, task_id, approval_id, tool_name, action_hash, now),
+        )
+        await self.conn.commit()
+        if cur.rowcount == 1:
+            return True, None
+        existing = await self.get_tool_execution(idempotency_key)
+        return False, existing
+
+    async def complete_tool_execution(
+        self,
+        idempotency_key: str,
+        *,
+        status: str,
+        result: Optional[Any] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        now = utc_now_iso()
+        res_json = json.dumps(result) if result is not None else None
+        await self.conn.execute(
+            """
+            UPDATE tool_executions SET status = ?, result_json = ?, error = ?, completed_at = ?
+            WHERE idempotency_key = ?
+            """,
+            (status, res_json, error, now, idempotency_key),
+        )
+        await self.conn.commit()
+
     # --- Memories ---
+
+    def _row_to_memory(self, r: aiosqlite.Row) -> MemoryRecord:
+        keys = r.keys()
+        return MemoryRecord(
+            id=r["id"],
+            category=MemoryCategory(r["category"]),
+            content=r["content"],
+            importance=r["importance"],
+            expires_at=r["expires_at"],
+            source=r["source"] if "source" in keys and r["source"] else "user",
+            status=r["status"] if "status" in keys and r["status"] else "active",
+            superseded_by=r["superseded_by"] if "superseded_by" in keys else None,
+            conflict_note=r["conflict_note"] if "conflict_note" in keys else None,
+            created_at=r["created_at"],
+            updated_at=r["updated_at"],
+        )
 
     async def add_memory(
         self,
@@ -398,22 +682,17 @@ class SQLiteDatabase:
         importance: int = 5,
         expires_at: Optional[str] = None,
         embedding: Optional[List[float]] = None,
+        source: str = "user",
+        status: str = "active",
     ) -> MemoryRecord:
-        # Duplicate check (exact content match)
+        # Duplicate check among active memories (exact content match)
         async with self.conn.execute(
-            "SELECT * FROM memories WHERE content = ? LIMIT 1", (content,)
+            "SELECT * FROM memories WHERE content = ? AND COALESCE(status, 'active') = 'active' LIMIT 1",
+            (content,),
         ) as cur:
             existing = await cur.fetchone()
             if existing:
-                return MemoryRecord(
-                    id=existing["id"],
-                    category=MemoryCategory(existing["category"]),
-                    content=existing["content"],
-                    importance=existing["importance"],
-                    expires_at=existing["expires_at"],
-                    created_at=existing["created_at"],
-                    updated_at=existing["updated_at"],
-                )
+                return self._row_to_memory(existing)
 
         mid = str(uuid.uuid4())
         now = utc_now_iso()
@@ -421,10 +700,11 @@ class SQLiteDatabase:
         await self.conn.execute(
             """
             INSERT INTO memories (
-                id, category, content, importance, expires_at, embedding_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                id, category, content, importance, expires_at, embedding_json,
+                source, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (mid, category.value, content, importance, expires_at, emb_json, now, now),
+            (mid, category.value, content, importance, expires_at, emb_json, source, status, now, now),
         )
         await self.conn.commit()
         return MemoryRecord(
@@ -433,31 +713,79 @@ class SQLiteDatabase:
             content=content,
             importance=importance,
             expires_at=expires_at,
+            source=source,
+            status=status,
             created_at=now,
             updated_at=now,
         )
 
-    async def list_memories_with_embeddings(
-        self, limit: int = 200
-    ) -> List[tuple[MemoryRecord, Optional[List[float]]]]:
+    async def get_memory(self, memory_id: str) -> Optional[MemoryRecord]:
         async with self.conn.execute(
-            "SELECT * FROM memories ORDER BY importance DESC, updated_at DESC LIMIT ?",
-            (limit,),
+            "SELECT * FROM memories WHERE id = ?", (memory_id,)
         ) as cur:
+            row = await cur.fetchone()
+            return self._row_to_memory(row) if row else None
+
+    async def delete_memory(self, memory_id: str) -> bool:
+        cur = await self.conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+        await self.conn.commit()
+        return cur.rowcount > 0
+
+    async def mark_memory_superseded(
+        self,
+        memory_id: str,
+        *,
+        superseded_by: str,
+        conflict_note: str,
+    ) -> None:
+        now = utc_now_iso()
+        await self.conn.execute(
+            """
+            UPDATE memories SET status = 'superseded', superseded_by = ?, conflict_note = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (superseded_by, conflict_note, now, memory_id),
+        )
+        await self.conn.commit()
+
+    async def restore_memory(self, memory_id: str) -> Optional[MemoryRecord]:
+        now = utc_now_iso()
+        await self.conn.execute(
+            """
+            UPDATE memories SET status = 'active', superseded_by = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (now, memory_id),
+        )
+        await self.conn.commit()
+        return await self.get_memory(memory_id)
+
+    async def prune_expired_memories(self) -> int:
+        now = utc_now_iso()
+        cur = await self.conn.execute(
+            """
+            UPDATE memories SET status = 'expired', updated_at = ?
+            WHERE expires_at IS NOT NULL AND expires_at <= ?
+              AND COALESCE(status, 'active') = 'active'
+            """,
+            (now, now),
+        )
+        await self.conn.commit()
+        return int(cur.rowcount or 0)
+
+    async def list_memories_with_embeddings(
+        self, limit: int = 200, *, include_inactive: bool = False
+    ) -> List[tuple[MemoryRecord, Optional[List[float]]]]:
+        sql = (
+            "SELECT * FROM memories ORDER BY importance DESC, updated_at DESC LIMIT ?"
+            if include_inactive
+            else "SELECT * FROM memories WHERE COALESCE(status, 'active') = 'active' ORDER BY importance DESC, updated_at DESC LIMIT ?"
+        )
+        async with self.conn.execute(sql, (limit,)) as cur:
             rows = await cur.fetchall()
             out: List[tuple[MemoryRecord, Optional[List[float]]]] = []
             for r in rows:
-                rec = MemoryRecord(
-                    id=r["id"],
-                    category=MemoryCategory(r["category"]),
-                    content=r["content"],
-                    importance=r["importance"],
-                    expires_at=r["expires_at"],
-                    created_at=r["created_at"],
-                    updated_at=r["updated_at"],
-                )
-                emb = json.loads(r["embedding_json"]) if r["embedding_json"] else None
-                out.append((rec, emb))
+                out.append((self._row_to_memory(r), json.loads(r["embedding_json"]) if r["embedding_json"] else None))
             return out
 
     async def update_memory_embedding(self, memory_id: str, embedding: List[float]) -> None:
@@ -468,33 +796,24 @@ class SQLiteDatabase:
         await self.conn.commit()
 
     async def list_memories(
-        self, query: Optional[str] = None, limit: int = 50
+        self,
+        query: Optional[str] = None,
+        limit: int = 50,
+        *,
+        include_inactive: bool = False,
     ) -> List[MemoryRecord]:
+        status_clause = "" if include_inactive else "COALESCE(status, 'active') = 'active'"
         if query:
-            sql = """
-                SELECT * FROM memories
-                WHERE content LIKE ?
-                ORDER BY importance DESC, updated_at DESC
-                LIMIT ?
-            """
+            where = f"({status_clause} AND content LIKE ?)" if status_clause else "content LIKE ?"
+            sql = f"SELECT * FROM memories WHERE {where} ORDER BY importance DESC, updated_at DESC LIMIT ?"
             params: tuple[Any, ...] = (f"%{query}%", limit)
         else:
-            sql = "SELECT * FROM memories ORDER BY importance DESC, updated_at DESC LIMIT ?"
+            where = f"WHERE {status_clause}" if status_clause else ""
+            sql = f"SELECT * FROM memories {where} ORDER BY importance DESC, updated_at DESC LIMIT ?"
             params = (limit,)
         async with self.conn.execute(sql, params) as cur:
             rows = await cur.fetchall()
-            return [
-                MemoryRecord(
-                    id=r["id"],
-                    category=MemoryCategory(r["category"]),
-                    content=r["content"],
-                    importance=r["importance"],
-                    expires_at=r["expires_at"],
-                    created_at=r["created_at"],
-                    updated_at=r["updated_at"],
-                )
-                for r in rows
-            ]
+            return [self._row_to_memory(r) for r in rows]
 
     # --- Audit Logs ---
 

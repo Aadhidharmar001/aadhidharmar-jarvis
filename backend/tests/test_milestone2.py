@@ -47,6 +47,19 @@ class MultiStepFakeLLM(LLMProvider):
         if last_user == "present the final answer based on this verified result." and not self.infinite_loop:
             return "Verified result summarized: " + messages[-2]["content"]
 
+        if (
+            len(messages) >= 2
+            and "run_approved_python" in messages[-2]["content"]
+            and "present the final answer" in last_user
+        ):
+            return json.dumps(
+                {
+                    "action": "respond",
+                    "plan": ["Run calculation in Python sandbox", "Summarize output"],
+                    "reply": "Verified result summarized: " + messages[-2]["content"],
+                }
+            )
+
         if "run python" in last_user and "review the verified tool output" not in last_user:
             return json.dumps(
                 {
